@@ -28,12 +28,29 @@ hooks:
 agent:
   max_concurrent_agents: 10
   max_turns: 20
-codex:
-  command: codex --config shell_environment_policy.inherit=all --config 'model="gpt-5.5"' --config model_reasoning_effort=xhigh app-server
-  approval_policy: never
-  thread_sandbox: workspace-write
-  turn_sandbox_policy:
-    type: workspaceWrite
+# Agent backend selection. Supported kinds: opencode (default), claude, copilot, codex.
+# See elixir/docs/USAGE.md for full configuration reference.
+agent_backend:
+  kind: opencode
+  approval_mode: auto-approve
+  opencode:
+    # model: "anthropic/claude-sonnet-4-20250514"
+    # model: "google/gemini-2.5-pro"
+    # model: "openai/gpt-4o"
+# To use Claude Code instead:
+# agent_backend:
+#   kind: claude
+#   approval_mode: auto-approve
+#   claude:
+#     model: "claude-sonnet-4-20250514"
+# To use GitHub Copilot instead:
+# agent_backend:
+#   kind: copilot
+#   approval_mode: auto-approve
+# To use legacy Codex:
+# codex:
+#   command: codex app-server
+#   approval_policy: never
 ---
 
 You are working on a Linear ticket `{{ issue.identifier }}`

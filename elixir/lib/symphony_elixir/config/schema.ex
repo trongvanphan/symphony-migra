@@ -199,6 +199,119 @@ defmodule SymphonyElixir.Config.Schema do
     end
   end
 
+  defmodule ClaudeConfig do
+    @moduledoc false
+    use Ecto.Schema
+    import Ecto.Changeset
+
+    @primary_key false
+    embedded_schema do
+      field(:model, :string)
+      field(:allowed_tools, {:array, :string}, default: ["Bash", "Read", "Write", "Edit", "Glob", "Grep"])
+    end
+
+    @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
+    def changeset(schema, attrs) do
+      schema
+      |> cast(attrs, [:model, :allowed_tools], empty_values: [])
+    end
+  end
+
+  defmodule CopilotConfig do
+    @moduledoc false
+    use Ecto.Schema
+    import Ecto.Changeset
+
+    @primary_key false
+    embedded_schema do
+      field(:model, :string)
+      field(:silent, :boolean, default: true)
+    end
+
+    @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
+    def changeset(schema, attrs) do
+      schema
+      |> cast(attrs, [:model, :silent], empty_values: [])
+    end
+  end
+
+  defmodule OpenCodeConfig do
+    @moduledoc false
+    use Ecto.Schema
+    import Ecto.Changeset
+
+    @primary_key false
+    embedded_schema do
+      field(:model, :string)
+      field(:output_format, :string, default: "json")
+    end
+
+    @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
+    def changeset(schema, attrs) do
+      schema
+      |> cast(attrs, [:model, :output_format], empty_values: [])
+    end
+  end
+
+  defmodule AgentBackendConfig do
+    @moduledoc """
+    Schema for the `agent_backend:` config block in WORKFLOW.md.
+
+    Selects which coding agent backend to use and holds per-backend
+    configuration sub-blocks.
+
+    When `kind` is nil and a `codex:` block is present in the WORKFLOW.md,
+    Symphony auto-selects the `codex` backend for backward compatibility.
+    When neither is provided, `opencode` is used as the default.
+    """
+    use Ecto.Schema
+    import Ecto.Changeset
+
+    @primary_key false
+    embedded_schema do
+      # Which backend to use: "codex" | "claude" | "copilot" | "opencode"
+      field(:kind, :string, default: "opencode")
+      # Override the base CLI executable (optional)
+      field(:command, :string)
+      # Unified permission mode: "auto-approve" | "approve-edits" | "manual"
+      field(:approval_mode, :string, default: "auto-approve")
+      # Per-turn timeout in milliseconds
+      field(:timeout_ms, :integer, default: 3_600_000)
+      # Stall detection threshold (0 to disable)
+      field(:stall_timeout_ms, :integer, default: 300_000)
+      # Backend-specific sub-configs
+      embeds_one(:claude, SymphonyElixir.Config.Schema.ClaudeConfig,
+        on_replace: :update,
+        defaults_to_struct: true
+      )
+
+      embeds_one(:copilot, SymphonyElixir.Config.Schema.CopilotConfig,
+        on_replace: :update,
+        defaults_to_struct: true
+      )
+
+      embeds_one(:opencode, SymphonyElixir.Config.Schema.OpenCodeConfig,
+        on_replace: :update,
+        defaults_to_struct: true
+      )
+    end
+
+    @valid_kinds ~w(codex claude copilot opencode)
+
+    @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
+    def changeset(schema, attrs) do
+      schema
+      |> cast(attrs, [:kind, :command, :approval_mode, :timeout_ms, :stall_timeout_ms], empty_values: [])
+      |> validate_inclusion(:kind, @valid_kinds, message: "must be one of: #{Enum.join(@valid_kinds, ", ")}")
+      |> validate_inclusion(:approval_mode, ~w(auto-approve approve-edits manual), message: "must be one of: auto-approve, approve-edits, manual")
+      |> validate_number(:timeout_ms, greater_than: 0)
+      |> validate_number(:stall_timeout_ms, greater_than_or_equal_to: 0)
+      |> cast_embed(:claude, with: &ClaudeConfig.changeset/2)
+      |> cast_embed(:copilot, with: &CopilotConfig.changeset/2)
+      |> cast_embed(:opencode, with: &OpenCodeConfig.changeset/2)
+    end
+  end
+
   defmodule Hooks do
     @moduledoc false
     use Ecto.Schema
@@ -268,6 +381,7 @@ defmodule SymphonyElixir.Config.Schema do
     embeds_one(:worker, Worker, on_replace: :update, defaults_to_struct: true)
     embeds_one(:agent, Agent, on_replace: :update, defaults_to_struct: true)
     embeds_one(:codex, Codex, on_replace: :update, defaults_to_struct: true)
+    embeds_one(:agent_backend, AgentBackendConfig, on_replace: :update, defaults_to_struct: true)
     embeds_one(:hooks, Hooks, on_replace: :update, defaults_to_struct: true)
     embeds_one(:observability, Observability, on_replace: :update, defaults_to_struct: true)
     embeds_one(:server, Server, on_replace: :update, defaults_to_struct: true)
@@ -360,6 +474,7 @@ defmodule SymphonyElixir.Config.Schema do
     |> cast_embed(:worker, with: &Worker.changeset/2)
     |> cast_embed(:agent, with: &Agent.changeset/2)
     |> cast_embed(:codex, with: &Codex.changeset/2)
+    |> cast_embed(:agent_backend, with: &AgentBackendConfig.changeset/2)
     |> cast_embed(:hooks, with: &Hooks.changeset/2)
     |> cast_embed(:observability, with: &Observability.changeset/2)
     |> cast_embed(:server, with: &Server.changeset/2)
@@ -383,7 +498,23 @@ defmodule SymphonyElixir.Config.Schema do
         turn_sandbox_policy: normalize_optional_map(settings.codex.turn_sandbox_policy)
     }
 
-    %{settings | tracker: tracker, workspace: workspace, codex: codex}
+    # Backward-compat: if agent_backend.kind was not set but codex.command is
+    # explicitly configured (non-default), auto-select the codex backend so
+    # existing WORKFLOW.md files without an agent_backend: block keep working.
+    agent_backend =
+      cond do
+        settings.agent_backend.kind != nil ->
+          settings.agent_backend
+
+        settings.codex.command != nil and settings.codex.command != "codex app-server" ->
+          %{settings.agent_backend | kind: "codex"}
+
+        # No explicit agent_backend or codex command → default to opencode
+        true ->
+          %{settings.agent_backend | kind: "opencode"}
+      end
+
+    %{settings | tracker: tracker, workspace: workspace, codex: codex, agent_backend: agent_backend}
   end
 
   defp normalize_keys(value) when is_map(value) do

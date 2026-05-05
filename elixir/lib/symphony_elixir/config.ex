@@ -72,6 +72,34 @@ defmodule SymphonyElixir.Config do
     end
   end
 
+  @doc """
+  Returns the active agent backend kind string (e.g. "opencode", "claude", "codex").
+  """
+  @spec agent_backend_kind() :: String.t()
+  def agent_backend_kind do
+    settings!().agent_backend.kind
+  end
+
+  @doc """
+  Returns the backend module for the currently configured agent backend kind.
+  Raises `ArgumentError` if the configured kind is not supported.
+  """
+  @spec agent_backend_module() :: module()
+  def agent_backend_module do
+    kind = agent_backend_kind()
+
+    case SymphonyElixir.AgentBackend.backend_module(kind) do
+      {:error, :unsupported_backend} ->
+        raise ArgumentError,
+          message:
+            "Unsupported agent_backend.kind: #{inspect(kind)}. " <>
+              "Must be one of: #{Enum.join(SymphonyElixir.AgentBackend.supported_kinds(), ", ")}"
+
+      module ->
+        module
+    end
+  end
+
   @spec workflow_prompt() :: String.t()
   def workflow_prompt do
     case Workflow.current() do
@@ -127,6 +155,10 @@ defmodule SymphonyElixir.Config do
 
       settings.tracker.kind == "linear" and not is_binary(settings.tracker.project_slug) ->
         {:error, :missing_linear_project_slug}
+
+      SymphonyElixir.AgentBackend.backend_module(settings.agent_backend.kind) ==
+          {:error, :unsupported_backend} ->
+        {:error, {:unsupported_agent_backend, settings.agent_backend.kind}}
 
       true ->
         :ok
