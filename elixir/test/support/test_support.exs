@@ -107,6 +107,14 @@ defmodule SymphonyElixir.TestSupport do
           max_turns: 20,
           max_retry_backoff_ms: 300_000,
           max_concurrent_agents_by_state: %{},
+<<<<<<< Updated upstream
+=======
+          # agent_backend: explicit kind override (nil = auto-derive)
+          agent_backend_kind: nil,
+          agent_backend_command: nil,
+          agent_backend_stall_timeout_ms: 300_000,
+          # Kept for backward compat — also sets agent_backend to codex when present
+>>>>>>> Stashed changes
           codex_command: "codex app-server",
           codex_approval_policy: %{reject: %{sandbox_approval: true, rules: true, mcp_elicitations: true}},
           codex_thread_sandbox: "workspace-write",
@@ -163,6 +171,19 @@ defmodule SymphonyElixir.TestSupport do
     server_host = Keyword.get(config, :server_host)
     prompt = Keyword.get(config, :prompt)
 
+<<<<<<< Updated upstream
+=======
+    # Auto-derive agent_backend_kind: explicit override > "codex" when codex_command differs > "opencode"
+    agent_backend_kind =
+      Keyword.get(config, :agent_backend_kind) ||
+        if codex_command in [nil, "", "codex app-server"],
+          do: "opencode",
+          else: "codex"
+
+    agent_backend_command = Keyword.get(config, :agent_backend_command)
+    agent_backend_stall_timeout_ms = Keyword.get(config, :agent_backend_stall_timeout_ms)
+
+>>>>>>> Stashed changes
     sections =
       [
         "---",
@@ -184,6 +205,10 @@ defmodule SymphonyElixir.TestSupport do
         "  max_turns: #{yaml_value(max_turns)}",
         "  max_retry_backoff_ms: #{yaml_value(max_retry_backoff_ms)}",
         "  max_concurrent_agents_by_state: #{yaml_value(max_concurrent_agents_by_state)}",
+<<<<<<< Updated upstream
+=======
+        agent_backend_yaml(agent_backend_kind, agent_backend_command, agent_backend_stall_timeout_ms),
+>>>>>>> Stashed changes
         "codex:",
         "  command: #{yaml_value(codex_command)}",
         "  approval_policy: #{yaml_value(codex_approval_policy)}",
@@ -203,6 +228,22 @@ defmodule SymphonyElixir.TestSupport do
     Enum.join(sections, "\n") <> "\n"
   end
 
+<<<<<<< Updated upstream
+=======
+  defp agent_backend_yaml(kind, command, stall_timeout_ms) do
+    lines = [
+      "agent_backend:",
+      "  kind: #{yaml_value(kind)}",
+      "  stall_timeout_ms: #{yaml_value(stall_timeout_ms)}"
+    ]
+
+    lines =
+      if command, do: lines ++ ["  command: #{yaml_value(command)}"], else: lines
+
+    Enum.join(lines, "\n")
+  end
+
+>>>>>>> Stashed changes
   defp yaml_value(value) when is_binary(value) do
     "\"" <> String.replace(value, "\"", "\\\"") <> "\""
   end
