@@ -20,17 +20,13 @@ defmodule SymphonyElixir.Config do
   {% endif %}
   """
 
-  @type codex_runtime_settings :: %{
-          approval_policy: String.t() | map(),
-          thread_sandbox: String.t(),
-          turn_sandbox_policy: map()
-        }
-
   @spec settings() :: {:ok, Schema.t()} | {:error, term()}
   def settings do
     case Workflow.current() do
       {:ok, %{config: config}} when is_map(config) ->
-        Schema.parse(config)
+        with {:ok, settings} <- Schema.parse(config) do
+          {:ok, apply_runtime_overrides(settings)}
+        end
 
       {:error, reason} ->
         {:error, reason}
@@ -61,42 +57,19 @@ defmodule SymphonyElixir.Config do
 
   def max_concurrent_agents_for_state(_state_name), do: settings!().agent.max_concurrent_agents
 
-  @spec codex_turn_sandbox_policy(Path.t() | nil) :: map()
-  def codex_turn_sandbox_policy(workspace \\ nil) do
-    case Schema.resolve_runtime_turn_sandbox_policy(settings!(), workspace) do
-      {:ok, policy} ->
-        policy
-
-      {:error, reason} ->
-        raise ArgumentError, message: "Invalid codex turn sandbox policy: #{inspect(reason)}"
-    end
-  end
-
   @doc """
-  Returns the active agent backend kind string (e.g. "opencode", "claude", "codex").
+  Returns the agent backend module based on the `agent_runtime.backend` config.
+
+  Defaults to `SymphonyElixir.Pi.RpcBackend`.
   """
-  @spec agent_backend_kind() :: String.t()
-  def agent_backend_kind do
-    settings!().agent_backend.kind
-  end
-
-  @doc """
-  Returns the backend module for the currently configured agent backend kind.
-  Raises `ArgumentError` if the configured kind is not supported.
-  """
-  @spec agent_backend_module() :: module()
-  def agent_backend_module do
-    kind = agent_backend_kind()
-
-    case SymphonyElixir.AgentBackend.backend_module(kind) do
-      {:error, :unsupported_backend} ->
-        raise ArgumentError,
-          message:
-            "Unsupported agent_backend.kind: #{inspect(kind)}. " <>
-              "Must be one of: #{Enum.join(SymphonyElixir.AgentBackend.supported_kinds(), ", ")}"
-
-      module ->
+  @spec backend_module() :: module()
+  def backend_module do
+    case Application.get_env(:symphony_elixir, :backend_module_override) do
+      module when is_atom(module) and not is_nil(module) ->
         module
+
+      _ ->
+        SymphonyElixir.Pi.RpcBackend
     end
   end
 
@@ -126,20 +99,16 @@ defmodule SymphonyElixir.Config do
     end
   end
 
-  @spec codex_runtime_settings(Path.t() | nil, keyword()) ::
-          {:ok, codex_runtime_settings()} | {:error, term()}
-  def codex_runtime_settings(workspace \\ nil, opts \\ []) do
-    with {:ok, settings} <- settings() do
-      with {:ok, turn_sandbox_policy} <-
-             Schema.resolve_runtime_turn_sandbox_policy(settings, workspace, opts) do
-        {:ok,
-         %{
-           approval_policy: settings.codex.approval_policy,
-           thread_sandbox: settings.codex.thread_sandbox,
-           turn_sandbox_policy: turn_sandbox_policy
-         }}
-      end
-    end
+  @spec set_runtime_overrides(map()) :: :ok
+  def set_runtime_overrides(overrides) when is_map(overrides) do
+    Application.put_env(:symphony_elixir, :workflow_runtime_overrides, overrides)
+    :ok
+  end
+
+  @spec clear_runtime_overrides() :: :ok
+  def clear_runtime_overrides do
+    Application.delete_env(:symphony_elixir, :workflow_runtime_overrides)
+    :ok
   end
 
   defp validate_semantics(settings) do
@@ -155,10 +124,6 @@ defmodule SymphonyElixir.Config do
 
       settings.tracker.kind == "linear" and not is_binary(settings.tracker.project_slug) ->
         {:error, :missing_linear_project_slug}
-
-      SymphonyElixir.AgentBackend.backend_module(settings.agent_backend.kind) ==
-          {:error, :unsupported_backend} ->
-        {:error, {:unsupported_agent_backend, settings.agent_backend.kind}}
 
       true ->
         :ok
@@ -181,6 +146,44 @@ defmodule SymphonyElixir.Config do
 
       other ->
         "Invalid WORKFLOW.md config: #{inspect(other)}"
+    end
+  end
+
+  defp apply_runtime_overrides(settings) do
+    overrides = Application.get_env(:symphony_elixir, :workflow_runtime_overrides, %{})
+
+    settings
+    |> apply_pi_overrides(Map.get(overrides, :pi, %{}))
+    |> apply_auto_review_overrides(Map.get(overrides, :auto_review, %{}))
+  end
+
+  defp apply_pi_overrides(settings, overrides) when map_size(overrides) == 0, do: settings
+
+  defp apply_pi_overrides(settings, overrides) do
+    pi =
+      settings.pi
+      |> maybe_override(:model, overrides)
+      |> maybe_override(:thinking, overrides)
+
+    %{settings | pi: pi}
+  end
+
+  defp apply_auto_review_overrides(settings, overrides) when map_size(overrides) == 0, do: settings
+
+  defp apply_auto_review_overrides(settings, overrides) do
+    auto_review =
+      settings.auto_review
+      |> maybe_override(:enabled, overrides)
+      |> maybe_override(:model, overrides)
+      |> maybe_override(:thinking, overrides)
+
+    %{settings | auto_review: auto_review}
+  end
+
+  defp maybe_override(struct, key, overrides) do
+    case Map.fetch(overrides, key) do
+      {:ok, value} -> Map.put(struct, key, value)
+      :error -> struct
     end
   end
 end

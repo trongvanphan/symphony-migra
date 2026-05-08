@@ -8,7 +8,6 @@ defmodule SymphonyElixir.TestSupport do
 
       alias SymphonyElixir.AgentRunner
       alias SymphonyElixir.CLI
-      alias SymphonyElixir.Codex.AppServer
       alias SymphonyElixir.Config
       alias SymphonyElixir.HttpServer
       alias SymphonyElixir.Linear.Client
@@ -40,6 +39,7 @@ defmodule SymphonyElixir.TestSupport do
 
         on_exit(fn ->
           Application.delete_env(:symphony_elixir, :workflow_file_path)
+          Application.delete_env(:symphony_elixir, :workflow_runtime_overrides)
           Application.delete_env(:symphony_elixir, :server_port_override)
           Application.delete_env(:symphony_elixir, :memory_tracker_issues)
           Application.delete_env(:symphony_elixir, :memory_tracker_recipient)
@@ -70,23 +70,48 @@ defmodule SymphonyElixir.TestSupport do
   def restore_env(key, value), do: System.put_env(key, value)
 
   def stop_default_http_server do
-    case Enum.find(Supervisor.which_children(SymphonyElixir.Supervisor), fn
-           {SymphonyElixir.HttpServer, _pid, _type, _modules} -> true
-           _child -> false
-         end) do
-      {SymphonyElixir.HttpServer, pid, _type, _modules} when is_pid(pid) ->
-        :ok = Supervisor.terminate_child(SymphonyElixir.Supervisor, SymphonyElixir.HttpServer)
-
-        if Process.alive?(pid) do
-          Process.exit(pid, :normal)
-        end
-
-        :ok
+    case Process.whereis(SymphonyElixir.Supervisor) do
+      pid when is_pid(pid) ->
+        pid
+        |> supervisor_children()
+        |> find_http_server_child()
+        |> stop_http_server_child(pid)
 
       _ ->
         :ok
     end
   end
+
+  defp supervisor_children(pid) when is_pid(pid) do
+    Supervisor.which_children(pid)
+  catch
+    :exit, _reason -> []
+  end
+
+  defp find_http_server_child(children) when is_list(children) do
+    Enum.find(children, fn
+      {SymphonyElixir.HttpServer, _pid, _type, _modules} -> true
+      _child -> false
+    end)
+  end
+
+  defp stop_http_server_child({SymphonyElixir.HttpServer, http_pid, _type, _modules}, supervisor_pid)
+       when is_pid(http_pid) do
+    _ =
+      try do
+        Supervisor.terminate_child(supervisor_pid, SymphonyElixir.HttpServer)
+      catch
+        :exit, _reason -> :ok
+      end
+
+    if Process.alive?(http_pid) do
+      Process.exit(http_pid, :normal)
+    end
+
+    :ok
+  end
+
+  defp stop_http_server_child(_child, _supervisor_pid), do: :ok
 
   defp workflow_content(overrides) do
     config =
@@ -101,23 +126,26 @@ defmodule SymphonyElixir.TestSupport do
           tracker_terminal_states: ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"],
           poll_interval_ms: 30_000,
           workspace_root: Path.join(System.tmp_dir!(), "symphony_workspaces"),
-          worker_ssh_hosts: [],
-          worker_max_concurrent_agents_per_host: nil,
           max_concurrent_agents: 10,
           max_turns: 20,
           max_retry_backoff_ms: 300_000,
           max_concurrent_agents_by_state: %{},
-          # agent_backend: explicit kind override (nil = auto-derive)
-          agent_backend_kind: nil,
-          agent_backend_command: nil,
-          # Kept for backward compat — also sets agent_backend to codex when present
-          codex_command: "codex app-server",
-          codex_approval_policy: %{reject: %{sandbox_approval: true, rules: true, mcp_elicitations: true}},
-          codex_thread_sandbox: "workspace-write",
-          codex_turn_sandbox_policy: nil,
-          codex_turn_timeout_ms: 3_600_000,
-          codex_read_timeout_ms: 5_000,
-          codex_stall_timeout_ms: 300_000,
+          agent_runtime_backend: "pi",
+          pi_command: "pi",
+          pi_model: nil,
+          pi_thinking: nil,
+          pi_session_subdir: ".symphony-pi/session",
+          pi_extension_dir: nil,
+          pi_turn_timeout_ms: 3_600_000,
+          pi_read_timeout_ms: 5_000,
+          pi_stall_timeout_ms: 300_000,
+          auto_review_enabled: false,
+          auto_review_model: nil,
+          auto_review_thinking: nil,
+          auto_review_max_rework_passes: 1,
+          auto_review_fresh_session: true,
+          worker_ssh_hosts: [],
+          worker_max_concurrent_agents_per_host: nil,
           hook_after_create: nil,
           hook_before_run: nil,
           hook_after_run: nil,
@@ -142,19 +170,26 @@ defmodule SymphonyElixir.TestSupport do
     tracker_terminal_states = Keyword.get(config, :tracker_terminal_states)
     poll_interval_ms = Keyword.get(config, :poll_interval_ms)
     workspace_root = Keyword.get(config, :workspace_root)
-    worker_ssh_hosts = Keyword.get(config, :worker_ssh_hosts)
-    worker_max_concurrent_agents_per_host = Keyword.get(config, :worker_max_concurrent_agents_per_host)
     max_concurrent_agents = Keyword.get(config, :max_concurrent_agents)
     max_turns = Keyword.get(config, :max_turns)
     max_retry_backoff_ms = Keyword.get(config, :max_retry_backoff_ms)
     max_concurrent_agents_by_state = Keyword.get(config, :max_concurrent_agents_by_state)
-    codex_command = Keyword.get(config, :codex_command)
-    codex_approval_policy = Keyword.get(config, :codex_approval_policy)
-    codex_thread_sandbox = Keyword.get(config, :codex_thread_sandbox)
-    codex_turn_sandbox_policy = Keyword.get(config, :codex_turn_sandbox_policy)
-    codex_turn_timeout_ms = Keyword.get(config, :codex_turn_timeout_ms)
-    codex_read_timeout_ms = Keyword.get(config, :codex_read_timeout_ms)
-    codex_stall_timeout_ms = Keyword.get(config, :codex_stall_timeout_ms)
+    agent_runtime_backend = Keyword.get(config, :agent_runtime_backend)
+    pi_command = Keyword.get(config, :pi_command)
+    pi_model = Keyword.get(config, :pi_model)
+    pi_thinking = Keyword.get(config, :pi_thinking)
+    pi_session_subdir = Keyword.get(config, :pi_session_subdir)
+    pi_extension_dir = Keyword.get(config, :pi_extension_dir)
+    pi_turn_timeout_ms = Keyword.get(config, :pi_turn_timeout_ms)
+    pi_read_timeout_ms = Keyword.get(config, :pi_read_timeout_ms)
+    pi_stall_timeout_ms = Keyword.get(config, :pi_stall_timeout_ms)
+    auto_review_enabled = Keyword.get(config, :auto_review_enabled)
+    auto_review_model = Keyword.get(config, :auto_review_model)
+    auto_review_thinking = Keyword.get(config, :auto_review_thinking)
+    auto_review_max_rework_passes = Keyword.get(config, :auto_review_max_rework_passes)
+    auto_review_fresh_session = Keyword.get(config, :auto_review_fresh_session)
+    worker_ssh_hosts = Keyword.get(config, :worker_ssh_hosts)
+    worker_max_concurrent_agents_per_host = Keyword.get(config, :worker_max_concurrent_agents_per_host)
     hook_after_create = Keyword.get(config, :hook_after_create)
     hook_before_run = Keyword.get(config, :hook_before_run)
     hook_after_run = Keyword.get(config, :hook_after_run)
@@ -166,15 +201,6 @@ defmodule SymphonyElixir.TestSupport do
     server_port = Keyword.get(config, :server_port)
     server_host = Keyword.get(config, :server_host)
     prompt = Keyword.get(config, :prompt)
-
-    # Auto-derive agent_backend_kind: explicit override > "codex" when codex_command differs > "opencode"
-    agent_backend_kind =
-      Keyword.get(config, :agent_backend_kind) ||
-        if codex_command in [nil, "", "codex app-server"],
-          do: "opencode",
-          else: "codex"
-
-    agent_backend_command = Keyword.get(config, :agent_backend_command)
 
     sections =
       [
@@ -191,21 +217,30 @@ defmodule SymphonyElixir.TestSupport do
         "  interval_ms: #{yaml_value(poll_interval_ms)}",
         "workspace:",
         "  root: #{yaml_value(workspace_root)}",
-        worker_yaml(worker_ssh_hosts, worker_max_concurrent_agents_per_host),
         "agent:",
         "  max_concurrent_agents: #{yaml_value(max_concurrent_agents)}",
         "  max_turns: #{yaml_value(max_turns)}",
         "  max_retry_backoff_ms: #{yaml_value(max_retry_backoff_ms)}",
         "  max_concurrent_agents_by_state: #{yaml_value(max_concurrent_agents_by_state)}",
-        agent_backend_yaml(agent_backend_kind, agent_backend_command),
-        "codex:",
-        "  command: #{yaml_value(codex_command)}",
-        "  approval_policy: #{yaml_value(codex_approval_policy)}",
-        "  thread_sandbox: #{yaml_value(codex_thread_sandbox)}",
-        "  turn_sandbox_policy: #{yaml_value(codex_turn_sandbox_policy)}",
-        "  turn_timeout_ms: #{yaml_value(codex_turn_timeout_ms)}",
-        "  read_timeout_ms: #{yaml_value(codex_read_timeout_ms)}",
-        "  stall_timeout_ms: #{yaml_value(codex_stall_timeout_ms)}",
+        agent_runtime_yaml(agent_runtime_backend),
+        pi_yaml(
+          pi_command,
+          pi_model,
+          pi_thinking,
+          pi_session_subdir,
+          pi_extension_dir,
+          pi_turn_timeout_ms,
+          pi_read_timeout_ms,
+          pi_stall_timeout_ms
+        ),
+        auto_review_yaml(
+          auto_review_enabled,
+          auto_review_model,
+          auto_review_thinking,
+          auto_review_max_rework_passes,
+          auto_review_fresh_session
+        ),
+        worker_yaml(worker_ssh_hosts, worker_max_concurrent_agents_per_host),
         hooks_yaml(hook_after_create, hook_before_run, hook_after_run, hook_before_remove, hook_timeout_ms),
         observability_yaml(observability_enabled, observability_refresh_ms, observability_render_interval_ms),
         server_yaml(server_port, server_host),
@@ -217,16 +252,54 @@ defmodule SymphonyElixir.TestSupport do
     Enum.join(sections, "\n") <> "\n"
   end
 
-  defp agent_backend_yaml(kind, command) do
-    lines = [
-      "agent_backend:",
-      "  kind: #{yaml_value(kind)}"
+  defp agent_runtime_yaml(nil), do: nil
+
+  defp agent_runtime_yaml(backend) when is_binary(backend) do
+    [
+      "agent_runtime:",
+      "  backend: #{yaml_value(backend)}"
     ]
+    |> Enum.join("\n")
+  end
 
-    lines =
-      if command, do: lines ++ ["  command: #{yaml_value(command)}"], else: lines
+  defp pi_yaml(nil, nil, nil, nil, nil, nil, nil, nil), do: nil
 
+  defp pi_yaml(command, model, thinking, session_subdir, extension_dir, turn_timeout_ms, read_timeout_ms, stall_timeout_ms) do
+    lines = ["pi:"]
+    lines = if command, do: lines ++ ["  command: #{yaml_value(command)}"], else: lines
+    lines = if model, do: lines ++ ["  model: #{yaml_value(model)}"], else: lines
+    lines = if thinking, do: lines ++ ["  thinking: #{yaml_value(thinking)}"], else: lines
+    lines = if session_subdir, do: lines ++ ["  session_subdir: #{yaml_value(session_subdir)}"], else: lines
+    lines = if extension_dir, do: lines ++ ["  extension_dir: #{yaml_value(extension_dir)}"], else: lines
+    lines = if turn_timeout_ms, do: lines ++ ["  turn_timeout_ms: #{yaml_value(turn_timeout_ms)}"], else: lines
+    lines = if read_timeout_ms, do: lines ++ ["  read_timeout_ms: #{yaml_value(read_timeout_ms)}"], else: lines
+    lines = if stall_timeout_ms, do: lines ++ ["  stall_timeout_ms: #{yaml_value(stall_timeout_ms)}"], else: lines
     Enum.join(lines, "\n")
+  end
+
+  defp auto_review_yaml(false, nil, nil, 1, true), do: nil
+
+  defp auto_review_yaml(enabled, model, thinking, max_rework_passes, fresh_session) do
+    lines = ["auto_review:"]
+    lines = lines ++ ["  enabled: #{yaml_value(enabled)}"]
+    lines = if model, do: lines ++ ["  model: #{yaml_value(model)}"], else: lines
+    lines = if thinking, do: lines ++ ["  thinking: #{yaml_value(thinking)}"], else: lines
+    lines = lines ++ ["  max_rework_passes: #{yaml_value(max_rework_passes)}"]
+    lines = lines ++ ["  fresh_session: #{yaml_value(fresh_session)}"]
+    Enum.join(lines, "\n")
+  end
+
+  defp worker_yaml([], nil), do: nil
+
+  defp worker_yaml(ssh_hosts, max_concurrent_agents_per_host) do
+    [
+      "worker:",
+      "  ssh_hosts: #{yaml_value(ssh_hosts)}",
+      max_concurrent_agents_per_host &&
+        "  max_concurrent_agents_per_host: #{yaml_value(max_concurrent_agents_per_host)}"
+    ]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join("\n")
   end
 
   defp yaml_value(value) when is_binary(value) do
@@ -263,21 +336,6 @@ defmodule SymphonyElixir.TestSupport do
       hook_entry("before_remove", hook_before_remove)
     ]
     |> Enum.reject(&is_nil/1)
-    |> Enum.join("\n")
-  end
-
-  defp worker_yaml(ssh_hosts, max_concurrent_agents_per_host)
-       when ssh_hosts in [nil, []] and is_nil(max_concurrent_agents_per_host),
-       do: nil
-
-  defp worker_yaml(ssh_hosts, max_concurrent_agents_per_host) do
-    [
-      "worker:",
-      ssh_hosts not in [nil, []] && "  ssh_hosts: #{yaml_value(ssh_hosts)}",
-      !is_nil(max_concurrent_agents_per_host) &&
-        "  max_concurrent_agents_per_host: #{yaml_value(max_concurrent_agents_per_host)}"
-    ]
-    |> Enum.reject(&(&1 in [nil, false]))
     |> Enum.join("\n")
   end
 

@@ -5,37 +5,9 @@ defmodule SymphonyElixir.Config.Schema do
 
   import Ecto.Changeset
 
-  alias SymphonyElixir.PathSafety
-
   @primary_key false
 
   @type t :: %__MODULE__{}
-
-  defmodule StringOrMap do
-    @moduledoc false
-    @behaviour Ecto.Type
-
-    @spec type() :: :map
-    def type, do: :map
-
-    @spec embed_as(term()) :: :self
-    def embed_as(_format), do: :self
-
-    @spec equal?(term(), term()) :: boolean()
-    def equal?(left, right), do: left == right
-
-    @spec cast(term()) :: {:ok, String.t() | map()} | :error
-    def cast(value) when is_binary(value) or is_map(value), do: {:ok, value}
-    def cast(_value), do: :error
-
-    @spec load(term()) :: {:ok, String.t() | map()} | :error
-    def load(value) when is_binary(value) or is_map(value), do: {:ok, value}
-    def load(_value), do: :error
-
-    @spec dump(term()) :: {:ok, String.t() | map()} | :error
-    def dump(value) when is_binary(value) or is_map(value), do: {:ok, value}
-    def dump(_value), do: :error
-  end
 
   defmodule Tracker do
     @moduledoc false
@@ -100,25 +72,6 @@ defmodule SymphonyElixir.Config.Schema do
     end
   end
 
-  defmodule Worker do
-    @moduledoc false
-    use Ecto.Schema
-    import Ecto.Changeset
-
-    @primary_key false
-    embedded_schema do
-      field(:ssh_hosts, {:array, :string}, default: [])
-      field(:max_concurrent_agents_per_host, :integer)
-    end
-
-    @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
-    def changeset(schema, attrs) do
-      schema
-      |> cast(attrs, [:ssh_hosts, :max_concurrent_agents_per_host], empty_values: [])
-      |> validate_number(:max_concurrent_agents_per_host, greater_than: 0)
-    end
-  end
-
   defmodule Agent do
     @moduledoc false
     use Ecto.Schema
@@ -150,27 +103,38 @@ defmodule SymphonyElixir.Config.Schema do
     end
   end
 
-  defmodule Codex do
+  defmodule AgentRuntime do
     @moduledoc false
     use Ecto.Schema
     import Ecto.Changeset
 
     @primary_key false
     embedded_schema do
-      field(:command, :string, default: "codex app-server")
+      field(:backend, :string, default: "pi")
+    end
 
-      field(:approval_policy, StringOrMap,
-        default: %{
-          "reject" => %{
-            "sandbox_approval" => true,
-            "rules" => true,
-            "mcp_elicitations" => true
-          }
-        }
-      )
+    @valid_backends ["pi"]
 
-      field(:thread_sandbox, :string, default: "workspace-write")
-      field(:turn_sandbox_policy, :map)
+    @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
+    def changeset(schema, attrs) do
+      schema
+      |> cast(attrs, [:backend], empty_values: [])
+      |> validate_inclusion(:backend, @valid_backends)
+    end
+  end
+
+  defmodule Pi do
+    @moduledoc false
+    use Ecto.Schema
+    import Ecto.Changeset
+
+    @primary_key false
+    embedded_schema do
+      field(:command, :string, default: "pi")
+      field(:model, :string)
+      field(:thinking, :string)
+      field(:session_subdir, :string, default: ".symphony-pi/session")
+      field(:extension_dir, :string)
       field(:turn_timeout_ms, :integer, default: 3_600_000)
       field(:read_timeout_ms, :integer, default: 5_000)
       field(:stall_timeout_ms, :integer, default: 300_000)
@@ -183,9 +147,10 @@ defmodule SymphonyElixir.Config.Schema do
         attrs,
         [
           :command,
-          :approval_policy,
-          :thread_sandbox,
-          :turn_sandbox_policy,
+          :model,
+          :thinking,
+          :session_subdir,
+          :extension_dir,
           :turn_timeout_ms,
           :read_timeout_ms,
           :stall_timeout_ms
@@ -199,116 +164,25 @@ defmodule SymphonyElixir.Config.Schema do
     end
   end
 
-  defmodule ClaudeConfig do
+  defmodule AutoReview do
     @moduledoc false
     use Ecto.Schema
     import Ecto.Changeset
 
     @primary_key false
     embedded_schema do
+      field(:enabled, :boolean, default: false)
       field(:model, :string)
-      field(:allowed_tools, {:array, :string}, default: ["Bash", "Read", "Write", "Edit", "Glob", "Grep"])
+      field(:thinking, :string)
+      field(:max_rework_passes, :integer, default: 1)
+      field(:fresh_session, :boolean, default: true)
     end
 
     @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
     def changeset(schema, attrs) do
       schema
-      |> cast(attrs, [:model, :allowed_tools], empty_values: [])
-    end
-  end
-
-  defmodule CopilotConfig do
-    @moduledoc false
-    use Ecto.Schema
-    import Ecto.Changeset
-
-    @primary_key false
-    embedded_schema do
-      field(:model, :string)
-      field(:silent, :boolean, default: true)
-    end
-
-    @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
-    def changeset(schema, attrs) do
-      schema
-      |> cast(attrs, [:model, :silent], empty_values: [])
-    end
-  end
-
-  defmodule OpenCodeConfig do
-    @moduledoc false
-    use Ecto.Schema
-    import Ecto.Changeset
-
-    @primary_key false
-    embedded_schema do
-      field(:model, :string)
-      field(:output_format, :string, default: "json")
-    end
-
-    @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
-    def changeset(schema, attrs) do
-      schema
-      |> cast(attrs, [:model, :output_format], empty_values: [])
-    end
-  end
-
-  defmodule AgentBackendConfig do
-    @moduledoc """
-    Schema for the `agent_backend:` config block in WORKFLOW.md.
-
-    Selects which coding agent backend to use and holds per-backend
-    configuration sub-blocks.
-
-    When `kind` is nil and a `codex:` block is present in the WORKFLOW.md,
-    Symphony auto-selects the `codex` backend for backward compatibility.
-    When neither is provided, `opencode` is used as the default.
-    """
-    use Ecto.Schema
-    import Ecto.Changeset
-
-    @primary_key false
-    embedded_schema do
-      # Which backend to use: "codex" | "claude" | "copilot" | "opencode"
-      field(:kind, :string, default: "opencode")
-      # Override the base CLI executable (optional)
-      field(:command, :string)
-      # Unified permission mode: "auto-approve" | "approve-edits" | "manual"
-      field(:approval_mode, :string, default: "auto-approve")
-      # Per-turn timeout in milliseconds
-      field(:timeout_ms, :integer, default: 3_600_000)
-      # Stall detection threshold (0 to disable)
-      field(:stall_timeout_ms, :integer, default: 300_000)
-      # Backend-specific sub-configs
-      embeds_one(:claude, SymphonyElixir.Config.Schema.ClaudeConfig,
-        on_replace: :update,
-        defaults_to_struct: true
-      )
-
-      embeds_one(:copilot, SymphonyElixir.Config.Schema.CopilotConfig,
-        on_replace: :update,
-        defaults_to_struct: true
-      )
-
-      embeds_one(:opencode, SymphonyElixir.Config.Schema.OpenCodeConfig,
-        on_replace: :update,
-        defaults_to_struct: true
-      )
-    end
-
-    @valid_kinds ~w(codex claude copilot opencode)
-
-    @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
-    def changeset(schema, attrs) do
-      schema
-      |> cast(attrs, [:kind, :command, :approval_mode, :timeout_ms, :stall_timeout_ms], empty_values: [])
-      |> validate_inclusion(:kind, @valid_kinds, message: "must be one of: #{Enum.join(@valid_kinds, ", ")}")
-      |> validate_inclusion(:approval_mode, ~w(auto-approve approve-edits manual), message: "must be one of: auto-approve, approve-edits, manual")
-      |> validate_number(:timeout_ms, greater_than: 0)
-      |> validate_number(:stall_timeout_ms, greater_than_or_equal_to: 0)
-      |> cast_embed(:claude, with: &ClaudeConfig.changeset/2)
-      |> cast_embed(:copilot, with: &CopilotConfig.changeset/2)
-      |> cast_embed(:opencode, with: &OpenCodeConfig.changeset/2)
+      |> cast(attrs, [:enabled, :model, :thinking, :max_rework_passes, :fresh_session], empty_values: [])
+      |> validate_number(:max_rework_passes, greater_than_or_equal_to: 0)
     end
   end
 
@@ -355,6 +229,25 @@ defmodule SymphonyElixir.Config.Schema do
     end
   end
 
+  defmodule Worker do
+    @moduledoc false
+    use Ecto.Schema
+    import Ecto.Changeset
+
+    @primary_key false
+    embedded_schema do
+      field(:ssh_hosts, {:array, :string}, default: [])
+      field(:max_concurrent_agents_per_host, :integer)
+    end
+
+    @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
+    def changeset(schema, attrs) do
+      schema
+      |> cast(attrs, [:ssh_hosts, :max_concurrent_agents_per_host], empty_values: [])
+      |> validate_number(:max_concurrent_agents_per_host, greater_than: 0)
+    end
+  end
+
   defmodule Server do
     @moduledoc false
     use Ecto.Schema
@@ -378,10 +271,11 @@ defmodule SymphonyElixir.Config.Schema do
     embeds_one(:tracker, Tracker, on_replace: :update, defaults_to_struct: true)
     embeds_one(:polling, Polling, on_replace: :update, defaults_to_struct: true)
     embeds_one(:workspace, Workspace, on_replace: :update, defaults_to_struct: true)
-    embeds_one(:worker, Worker, on_replace: :update, defaults_to_struct: true)
     embeds_one(:agent, Agent, on_replace: :update, defaults_to_struct: true)
-    embeds_one(:codex, Codex, on_replace: :update, defaults_to_struct: true)
-    embeds_one(:agent_backend, AgentBackendConfig, on_replace: :update, defaults_to_struct: true)
+    embeds_one(:agent_runtime, AgentRuntime, on_replace: :update, defaults_to_struct: true)
+    embeds_one(:pi, Pi, on_replace: :update, defaults_to_struct: true)
+    embeds_one(:auto_review, AutoReview, on_replace: :update, defaults_to_struct: true)
+    embeds_one(:worker, Worker, on_replace: :update, defaults_to_struct: true)
     embeds_one(:hooks, Hooks, on_replace: :update, defaults_to_struct: true)
     embeds_one(:observability, Observability, on_replace: :update, defaults_to_struct: true)
     embeds_one(:server, Server, on_replace: :update, defaults_to_struct: true)
@@ -400,34 +294,6 @@ defmodule SymphonyElixir.Config.Schema do
 
       {:error, changeset} ->
         {:error, {:invalid_workflow_config, format_errors(changeset)}}
-    end
-  end
-
-  @spec resolve_turn_sandbox_policy(%__MODULE__{}, Path.t() | nil) :: map()
-  def resolve_turn_sandbox_policy(settings, workspace \\ nil) do
-    case settings.codex.turn_sandbox_policy do
-      %{} = policy ->
-        policy
-
-      _ ->
-        workspace
-        |> default_workspace_root(settings.workspace.root)
-        |> expand_local_workspace_root()
-        |> default_turn_sandbox_policy()
-    end
-  end
-
-  @spec resolve_runtime_turn_sandbox_policy(%__MODULE__{}, Path.t() | nil, keyword()) ::
-          {:ok, map()} | {:error, term()}
-  def resolve_runtime_turn_sandbox_policy(settings, workspace \\ nil, opts \\ []) do
-    case settings.codex.turn_sandbox_policy do
-      %{} = policy ->
-        {:ok, policy}
-
-      _ ->
-        workspace
-        |> default_workspace_root(settings.workspace.root)
-        |> default_runtime_turn_sandbox_policy(opts)
     end
   end
 
@@ -471,10 +337,11 @@ defmodule SymphonyElixir.Config.Schema do
     |> cast_embed(:tracker, with: &Tracker.changeset/2)
     |> cast_embed(:polling, with: &Polling.changeset/2)
     |> cast_embed(:workspace, with: &Workspace.changeset/2)
-    |> cast_embed(:worker, with: &Worker.changeset/2)
     |> cast_embed(:agent, with: &Agent.changeset/2)
-    |> cast_embed(:codex, with: &Codex.changeset/2)
-    |> cast_embed(:agent_backend, with: &AgentBackendConfig.changeset/2)
+    |> cast_embed(:agent_runtime, with: &AgentRuntime.changeset/2)
+    |> cast_embed(:pi, with: &Pi.changeset/2)
+    |> cast_embed(:auto_review, with: &AutoReview.changeset/2)
+    |> cast_embed(:worker, with: &Worker.changeset/2)
     |> cast_embed(:hooks, with: &Hooks.changeset/2)
     |> cast_embed(:observability, with: &Observability.changeset/2)
     |> cast_embed(:server, with: &Server.changeset/2)
@@ -492,29 +359,26 @@ defmodule SymphonyElixir.Config.Schema do
       | root: resolve_path_value(settings.workspace.root, Path.join(System.tmp_dir!(), "symphony_workspaces"))
     }
 
-    codex = %{
-      settings.codex
-      | approval_policy: normalize_keys(settings.codex.approval_policy),
-        turn_sandbox_policy: normalize_optional_map(settings.codex.turn_sandbox_policy)
-    }
-
-    # Backward-compat: if agent_backend.kind was not set but codex.command is
-    # explicitly configured (non-default), auto-select the codex backend so
-    # existing WORKFLOW.md files without an agent_backend: block keep working.
-    agent_backend =
-      cond do
-        settings.agent_backend.kind != nil ->
-          settings.agent_backend
-
-        settings.codex.command != nil and settings.codex.command != "codex app-server" ->
-          %{settings.agent_backend | kind: "codex"}
-
-        # No explicit agent_backend or codex command → default to opencode
-        true ->
-          %{settings.agent_backend | kind: "opencode"}
+    resolved_extension_dir =
+      case settings.pi.extension_dir do
+        dir when is_binary(dir) and dir != "" -> resolve_env_value(dir, nil)
+        _ -> nil
       end
 
-    %{settings | tracker: tracker, workspace: workspace, codex: codex, agent_backend: agent_backend}
+    pi = %{
+      settings.pi
+      | command: resolve_env_value(settings.pi.command, "pi"),
+        session_subdir: resolve_env_value(settings.pi.session_subdir, ".symphony-pi/session"),
+        extension_dir: resolved_extension_dir
+    }
+
+    auto_review = %{
+      settings.auto_review
+      | model: resolve_env_value(settings.auto_review.model, nil),
+        thinking: resolve_env_value(settings.auto_review.thinking, nil)
+    }
+
+    %{settings | tracker: tracker, workspace: workspace, pi: pi, auto_review: auto_review}
   end
 
   defp normalize_keys(value) when is_map(value) do
@@ -525,9 +389,6 @@ defmodule SymphonyElixir.Config.Schema do
 
   defp normalize_keys(value) when is_list(value), do: Enum.map(value, &normalize_keys/1)
   defp normalize_keys(value), do: value
-
-  defp normalize_optional_map(nil), do: nil
-  defp normalize_optional_map(value) when is_map(value), do: normalize_keys(value)
 
   defp normalize_key(value) when is_atom(value), do: Atom.to_string(value)
   defp normalize_key(value), do: to_string(value)
@@ -565,6 +426,8 @@ defmodule SymphonyElixir.Config.Schema do
         path
     end
   end
+
+  defp resolve_env_value(nil, fallback), do: fallback
 
   defp resolve_env_value(value, fallback) when is_binary(value) do
     case env_reference_name(value) do
@@ -609,48 +472,6 @@ defmodule SymphonyElixir.Config.Schema do
   end
 
   defp normalize_secret_value(_value), do: nil
-
-  defp default_turn_sandbox_policy(workspace) do
-    %{
-      "type" => "workspaceWrite",
-      "writableRoots" => [workspace],
-      "readOnlyAccess" => %{"type" => "fullAccess"},
-      "networkAccess" => false,
-      "excludeTmpdirEnvVar" => false,
-      "excludeSlashTmp" => false
-    }
-  end
-
-  defp default_runtime_turn_sandbox_policy(workspace_root, opts) when is_binary(workspace_root) do
-    if Keyword.get(opts, :remote, false) do
-      {:ok, default_turn_sandbox_policy(workspace_root)}
-    else
-      with expanded_workspace_root <- expand_local_workspace_root(workspace_root),
-           {:ok, canonical_workspace_root} <- PathSafety.canonicalize(expanded_workspace_root) do
-        {:ok, default_turn_sandbox_policy(canonical_workspace_root)}
-      end
-    end
-  end
-
-  defp default_runtime_turn_sandbox_policy(workspace_root, _opts) do
-    {:error, {:unsafe_turn_sandbox_policy, {:invalid_workspace_root, workspace_root}}}
-  end
-
-  defp default_workspace_root(workspace, _fallback) when is_binary(workspace) and workspace != "",
-    do: workspace
-
-  defp default_workspace_root(nil, fallback), do: fallback
-  defp default_workspace_root("", fallback), do: fallback
-  defp default_workspace_root(workspace, _fallback), do: workspace
-
-  defp expand_local_workspace_root(workspace_root)
-       when is_binary(workspace_root) and workspace_root != "" do
-    Path.expand(workspace_root)
-  end
-
-  defp expand_local_workspace_root(_workspace_root) do
-    Path.expand(Path.join(System.tmp_dir!(), "symphony_workspaces"))
-  end
 
   defp format_errors(changeset) do
     changeset

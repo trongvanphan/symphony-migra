@@ -1,23 +1,26 @@
 defmodule SymphonyElixir.Orchestrator do
   @moduledoc """
-  Polls Linear and dispatches repository copies to Codex-backed workers.
+  Polls Linear and dispatches repository copies to agent-backend workers.
   """
 
   use GenServer
   require Logger
   import Bitwise, only: [<<<: 2]
 
-  alias SymphonyElixir.{AgentRunner, Config, StatusDashboard, Tracker, Workspace}
+  alias SymphonyElixir.{AgentRunner, AutoReview, Config, StatusDashboard, Tracker, Workspace}
   alias SymphonyElixir.Linear.Issue
 
   @continuation_retry_delay_ms 1_000
   @failure_retry_base_ms 10_000
   # Slightly above the dashboard render interval so "checking now…" can render.
   @poll_transition_render_delay_ms 20
-  @empty_codex_totals %{
+  @empty_runtime_totals %{
     input_tokens: 0,
     output_tokens: 0,
+    cache_read_tokens: 0,
+    cache_write_tokens: 0,
     total_tokens: 0,
+    cost_total: 0.0,
     seconds_running: 0
   }
 
@@ -37,8 +40,8 @@ defmodule SymphonyElixir.Orchestrator do
       completed: MapSet.new(),
       claimed: MapSet.new(),
       retry_attempts: %{},
-      codex_totals: nil,
-      codex_rate_limits: nil
+      runtime_totals: nil,
+      runtime_rate_limits: nil
     ]
   end
 
@@ -60,8 +63,8 @@ defmodule SymphonyElixir.Orchestrator do
       poll_check_in_progress: false,
       tick_timer_ref: nil,
       tick_token: nil,
-      codex_totals: @empty_codex_totals,
-      codex_rate_limits: nil
+      runtime_totals: @empty_runtime_totals,
+      runtime_rate_limits: nil
     }
 
     run_terminal_workspace_cleanup()
@@ -129,6 +132,8 @@ defmodule SymphonyElixir.Orchestrator do
         state = record_session_completion_totals(state, running_entry)
         session_id = running_entry_session_id(running_entry)
 
+        worker_host = Map.get(running_entry, :worker_host)
+
         state =
           case reason do
             :normal ->
@@ -139,8 +144,7 @@ defmodule SymphonyElixir.Orchestrator do
               |> schedule_issue_retry(issue_id, 1, %{
                 identifier: running_entry.identifier,
                 delay_type: :continuation,
-                worker_host: Map.get(running_entry, :worker_host),
-                workspace_path: Map.get(running_entry, :workspace_path)
+                worker_host: worker_host
               })
 
             _ ->
@@ -151,8 +155,7 @@ defmodule SymphonyElixir.Orchestrator do
               schedule_issue_retry(state, issue_id, next_attempt, %{
                 identifier: running_entry.identifier,
                 error: "agent exited: #{inspect(reason)}",
-                worker_host: Map.get(running_entry, :worker_host),
-                workspace_path: Map.get(running_entry, :workspace_path)
+                worker_host: worker_host
               })
           end
 
@@ -163,8 +166,31 @@ defmodule SymphonyElixir.Orchestrator do
     end
   end
 
+  def handle_info(
+        {:runtime_worker_update, issue_id, %{event: _, timestamp: _} = update},
+        %{running: running} = state
+      ) do
+    case Map.get(running, issue_id) do
+      nil ->
+        {:noreply, state}
+
+      running_entry ->
+        {updated_running_entry, token_delta} = integrate_runtime_update(running_entry, update)
+
+        state =
+          state
+          |> apply_runtime_token_delta(token_delta)
+          |> apply_runtime_rate_limits(update)
+
+        notify_dashboard()
+        {:noreply, %{state | running: Map.put(running, issue_id, updated_running_entry)}}
+    end
+  end
+
+  def handle_info({:runtime_worker_update, _issue_id, _update}, state), do: {:noreply, state}
+
   def handle_info({:worker_runtime_info, issue_id, runtime_info}, %{running: running} = state)
-      when is_binary(issue_id) and is_map(runtime_info) do
+      when is_map(runtime_info) do
     case Map.get(running, issue_id) do
       nil ->
         {:noreply, state}
@@ -175,33 +201,9 @@ defmodule SymphonyElixir.Orchestrator do
           |> maybe_put_runtime_value(:worker_host, runtime_info[:worker_host])
           |> maybe_put_runtime_value(:workspace_path, runtime_info[:workspace_path])
 
-        notify_dashboard()
         {:noreply, %{state | running: Map.put(running, issue_id, updated_running_entry)}}
     end
   end
-
-  def handle_info(
-        {:codex_worker_update, issue_id, %{event: _, timestamp: _} = update},
-        %{running: running} = state
-      ) do
-    case Map.get(running, issue_id) do
-      nil ->
-        {:noreply, state}
-
-      running_entry ->
-        {updated_running_entry, token_delta} = integrate_codex_update(running_entry, update)
-
-        state =
-          state
-          |> apply_codex_token_delta(token_delta)
-          |> apply_codex_rate_limits(update)
-
-        notify_dashboard()
-        {:noreply, %{state | running: Map.put(running, issue_id, updated_running_entry)}}
-    end
-  end
-
-  def handle_info({:codex_worker_update, _issue_id, _update}, state), do: {:noreply, state}
 
   def handle_info({:retry_issue, issue_id, retry_token}, state) do
     result =
@@ -327,12 +329,6 @@ defmodule SymphonyElixir.Orchestrator do
     sort_issues_for_dispatch(issues)
   end
 
-  @doc false
-  @spec select_worker_host_for_test(term(), String.t() | nil) :: String.t() | nil | :no_worker_capacity
-  def select_worker_host_for_test(%State{} = state, preferred_worker_host) do
-    select_worker_host(state, preferred_worker_host)
-  end
-
   defp reconcile_running_issue_states([], state, _active_states, _terminal_states), do: state
 
   defp reconcile_running_issue_states([issue | rest], state, active_states, terminal_states) do
@@ -356,6 +352,9 @@ defmodule SymphonyElixir.Orchestrator do
 
         terminate_running_issue(state, issue.id, false)
 
+      protected_auto_review_handoff_state?(issue) ->
+        refresh_running_issue_state(state, issue)
+
       active_issue_state?(issue.state, active_states) ->
         refresh_running_issue_state(state, issue)
 
@@ -367,6 +366,13 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp reconcile_issue_state(_issue, state, _active_states, _terminal_states), do: state
+
+  defp protected_auto_review_handoff_state?(%Issue{state: state_name}) when is_binary(state_name) do
+    AutoReview.enabled?() and
+      normalize_issue_state(state_name) == normalize_issue_state(AutoReview.agent_review_state())
+  end
+
+  defp protected_auto_review_handoff_state?(_issue), do: false
 
   defp reconcile_missing_running_issue_ids(%State{} = state, requested_issue_ids, issues)
        when is_list(requested_issue_ids) and is_list(issues) do
@@ -446,7 +452,7 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp reconcile_stalled_running_issues(%State{} = state) do
-    timeout_ms = Config.settings!().codex.stall_timeout_ms
+    timeout_ms = runtime_stall_timeout_ms()
 
     cond do
       timeout_ms <= 0 ->
@@ -479,7 +485,7 @@ defmodule SymphonyElixir.Orchestrator do
       |> terminate_running_issue(issue_id, false)
       |> schedule_issue_retry(issue_id, next_attempt, %{
         identifier: identifier,
-        error: "stalled for #{elapsed_ms}ms without codex activity"
+        error: "stalled for #{elapsed_ms}ms without runtime activity"
       })
     else
       state
@@ -499,7 +505,7 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp last_activity_timestamp(running_entry) when is_map(running_entry) do
-    Map.get(running_entry, :last_codex_timestamp) || Map.get(running_entry, :started_at)
+    Map.get(running_entry, :last_runtime_timestamp) || Map.get(running_entry, :started_at)
   end
 
   defp last_activity_timestamp(_running_entry), do: nil
@@ -678,15 +684,13 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp do_dispatch_issue(%State{} = state, issue, attempt, preferred_worker_host) do
-    recipient = self()
-
     case select_worker_host(state, preferred_worker_host) do
       :no_worker_capacity ->
         Logger.debug("No SSH worker slots available for #{issue_context(issue)} preferred_worker_host=#{inspect(preferred_worker_host)}")
         state
 
       worker_host ->
-        spawn_issue_on_worker_host(state, issue, attempt, recipient, worker_host)
+        spawn_issue_on_worker_host(state, issue, attempt, self(), worker_host)
     end
   end
 
@@ -705,22 +709,38 @@ defmodule SymphonyElixir.Orchestrator do
             ref: ref,
             identifier: issue.identifier,
             issue: issue,
-            worker_host: worker_host,
-            workspace_path: nil,
             session_id: nil,
-            last_codex_message: nil,
-            last_codex_timestamp: nil,
-            last_codex_event: nil,
-            codex_app_server_pid: nil,
-            codex_input_tokens: 0,
-            codex_output_tokens: 0,
-            codex_total_tokens: 0,
-            codex_last_reported_input_tokens: 0,
-            codex_last_reported_output_tokens: 0,
-            codex_last_reported_total_tokens: 0,
+            last_runtime_message: nil,
+            last_runtime_timestamp: nil,
+            last_runtime_event: nil,
+            runtime_pid: nil,
+            runtime_input_tokens: 0,
+            runtime_output_tokens: 0,
+            runtime_cache_read_tokens: 0,
+            runtime_cache_write_tokens: 0,
+            runtime_total_tokens: 0,
+            runtime_cost_total: 0.0,
+            runtime_last_reported_input_tokens: 0,
+            runtime_last_reported_output_tokens: 0,
+            runtime_last_reported_cache_read_tokens: 0,
+            runtime_last_reported_cache_write_tokens: 0,
+            runtime_last_reported_total_tokens: 0,
+            runtime_last_reported_cost_total: 0.0,
+            runtime_model_id: nil,
+            runtime_provider: nil,
+            runtime_context_window: nil,
+            runtime_context_usage_tokens: nil,
+            runtime_context_usage_percent: nil,
+            runtime_thinking_level: nil,
+            runtime_is_streaming: nil,
+            runtime_is_compacting: nil,
+            runtime_auto_compaction_enabled: nil,
+            runtime_pending_message_count: nil,
             turn_count: 0,
             retry_attempt: normalize_retry_attempt(attempt),
-            started_at: DateTime.utc_now()
+            started_at: DateTime.utc_now(),
+            worker_host: worker_host,
+            workspace_path: nil
           })
 
         %{
@@ -780,8 +800,6 @@ defmodule SymphonyElixir.Orchestrator do
     due_at_ms = System.monotonic_time(:millisecond) + delay_ms
     identifier = pick_retry_identifier(issue_id, previous_retry, metadata)
     error = pick_retry_error(previous_retry, metadata)
-    worker_host = pick_retry_worker_host(previous_retry, metadata)
-    workspace_path = pick_retry_workspace_path(previous_retry, metadata)
 
     if is_reference(old_timer) do
       Process.cancel_timer(old_timer)
@@ -793,6 +811,8 @@ defmodule SymphonyElixir.Orchestrator do
 
     Logger.warning("Retrying issue_id=#{issue_id} issue_identifier=#{identifier} in #{delay_ms}ms (attempt #{next_attempt})#{error_suffix}")
 
+    worker_host = metadata[:worker_host] || Map.get(previous_retry, :worker_host)
+
     %{
       state
       | retry_attempts:
@@ -803,8 +823,7 @@ defmodule SymphonyElixir.Orchestrator do
             due_at_ms: due_at_ms,
             identifier: identifier,
             error: error,
-            worker_host: worker_host,
-            workspace_path: workspace_path
+            worker_host: worker_host
           })
     }
   end
@@ -815,8 +834,7 @@ defmodule SymphonyElixir.Orchestrator do
         metadata = %{
           identifier: Map.get(retry_entry, :identifier),
           error: Map.get(retry_entry, :error),
-          worker_host: Map.get(retry_entry, :worker_host),
-          workspace_path: Map.get(retry_entry, :workspace_path)
+          worker_host: Map.get(retry_entry, :worker_host)
         }
 
         {:ok, attempt, metadata, %{state | retry_attempts: Map.delete(state.retry_attempts, issue_id)}}
@@ -848,12 +866,13 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp handle_retry_issue_lookup(%Issue{} = issue, state, issue_id, attempt, metadata) do
     terminal_states = terminal_state_set()
+    worker_host = pick_retry_worker_host(metadata)
 
     cond do
       terminal_issue_state?(issue.state, terminal_states) ->
         Logger.info("Issue state is terminal: issue_id=#{issue_id} issue_identifier=#{issue.identifier} state=#{issue.state}; removing associated workspace")
 
-        cleanup_issue_workspace(issue.identifier, metadata[:worker_host])
+        cleanup_issue_workspace(issue.identifier, worker_host)
         {:noreply, release_issue_claim(state, issue_id)}
 
       retry_candidate_issue?(issue, terminal_states) ->
@@ -901,10 +920,12 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp handle_active_retry(state, issue, attempt, metadata) do
+    worker_host = pick_retry_worker_host(metadata)
+
     if retry_candidate_issue?(issue, terminal_state_set()) and
          dispatch_slots_available?(issue, state) and
-         worker_slots_available?(state, metadata[:worker_host]) do
-      {:noreply, dispatch_issue(state, issue, attempt, metadata[:worker_host])}
+         worker_slots_available?(state) do
+      {:noreply, dispatch_issue(state, issue, attempt, worker_host)}
     else
       Logger.debug("No available slots for retrying #{issue_context(issue)}; retrying again")
 
@@ -915,11 +936,21 @@ defmodule SymphonyElixir.Orchestrator do
          attempt + 1,
          Map.merge(metadata, %{
            identifier: issue.identifier,
-           error: "no available orchestrator slots"
+           error: "no available orchestrator slots",
+           worker_host: worker_host
          })
        )}
     end
   end
+
+  defp pick_retry_worker_host(metadata) when is_map(metadata) do
+    Map.get(metadata, :worker_host)
+  end
+
+  defp pick_retry_worker_host(_metadata), do: nil
+
+  defp maybe_put_runtime_value(entry, _key, nil), do: entry
+  defp maybe_put_runtime_value(entry, key, value), do: Map.put(entry, key, value)
 
   defp release_issue_claim(%State{} = state, issue_id) do
     %{state | claimed: MapSet.delete(state.claimed, issue_id)}
@@ -956,23 +987,48 @@ defmodule SymphonyElixir.Orchestrator do
     metadata[:error] || Map.get(previous_retry, :error)
   end
 
-  defp pick_retry_worker_host(previous_retry, metadata) do
-    metadata[:worker_host] || Map.get(previous_retry, :worker_host)
+  defp find_issue_by_id(issues, issue_id) when is_binary(issue_id) do
+    Enum.find(issues, fn
+      %Issue{id: ^issue_id} ->
+        true
+
+      _ ->
+        false
+    end)
   end
 
-  defp pick_retry_workspace_path(previous_retry, metadata) do
-    metadata[:workspace_path] || Map.get(previous_retry, :workspace_path)
+  defp find_issue_id_for_ref(running, ref) do
+    running
+    |> Enum.find_value(fn {issue_id, %{ref: running_ref}} ->
+      if running_ref == ref, do: issue_id
+    end)
   end
 
-  defp maybe_put_runtime_value(running_entry, _key, nil), do: running_entry
+  defp running_entry_session_id(%{session_id: session_id}) when is_binary(session_id),
+    do: session_id
 
-  defp maybe_put_runtime_value(running_entry, key, value) when is_map(running_entry) do
-    Map.put(running_entry, key, value)
+  defp running_entry_session_id(_running_entry), do: "n/a"
+
+  defp issue_context(%Issue{id: issue_id, identifier: identifier}) do
+    "issue_id=#{issue_id} issue_identifier=#{identifier}"
   end
+
+  defp available_slots(%State{} = state) do
+    max(
+      (state.max_concurrent_agents || Config.settings!().agent.max_concurrent_agents) -
+        map_size(state.running),
+      0
+    )
+  end
+
+  # ---------------------------------------------------------------------------
+  # Worker host selection
+  # ---------------------------------------------------------------------------
 
   defp select_worker_host(%State{} = state, preferred_worker_host) do
     case Config.settings!().worker.ssh_hosts do
       [] ->
+        # No SSH hosts configured — run locally
         nil
 
       hosts ->
@@ -1014,56 +1070,18 @@ defmodule SymphonyElixir.Orchestrator do
     end)
   end
 
-  defp worker_slots_available?(%State{} = state) do
-    select_worker_host(state, nil) != :no_worker_capacity
-  end
-
-  defp worker_slots_available?(%State{} = state, preferred_worker_host) do
-    select_worker_host(state, preferred_worker_host) != :no_worker_capacity
-  end
-
   defp worker_host_slots_available?(%State{} = state, worker_host) when is_binary(worker_host) do
     case Config.settings!().worker.max_concurrent_agents_per_host do
-      limit when is_integer(limit) and limit > 0 ->
-        running_worker_host_count(state.running, worker_host) < limit
-
-      _ ->
+      nil ->
         true
+
+      limit when is_integer(limit) ->
+        running_worker_host_count(state.running, worker_host) < limit
     end
   end
 
-  defp find_issue_by_id(issues, issue_id) when is_binary(issue_id) do
-    Enum.find(issues, fn
-      %Issue{id: ^issue_id} ->
-        true
-
-      _ ->
-        false
-    end)
-  end
-
-  defp find_issue_id_for_ref(running, ref) do
-    running
-    |> Enum.find_value(fn {issue_id, %{ref: running_ref}} ->
-      if running_ref == ref, do: issue_id
-    end)
-  end
-
-  defp running_entry_session_id(%{session_id: session_id}) when is_binary(session_id),
-    do: session_id
-
-  defp running_entry_session_id(_running_entry), do: "n/a"
-
-  defp issue_context(%Issue{id: issue_id, identifier: identifier}) do
-    "issue_id=#{issue_id} issue_identifier=#{identifier}"
-  end
-
-  defp available_slots(%State{} = state) do
-    max(
-      (state.max_concurrent_agents || Config.settings!().agent.max_concurrent_agents) -
-        map_size(state.running),
-      0
-    )
+  defp worker_slots_available?(%State{} = state) do
+    select_worker_host(state, nil) != :no_worker_capacity
   end
 
   @spec request_refresh() :: map() | :unavailable
@@ -1110,19 +1128,31 @@ defmodule SymphonyElixir.Orchestrator do
           issue_id: issue_id,
           identifier: metadata.identifier,
           state: metadata.issue.state,
-          worker_host: Map.get(metadata, :worker_host),
-          workspace_path: Map.get(metadata, :workspace_path),
           session_id: metadata.session_id,
-          codex_app_server_pid: metadata.codex_app_server_pid,
-          codex_input_tokens: metadata.codex_input_tokens,
-          codex_output_tokens: metadata.codex_output_tokens,
-          codex_total_tokens: metadata.codex_total_tokens,
+          runtime_pid: metadata.runtime_pid,
+          runtime_input_tokens: metadata.runtime_input_tokens,
+          runtime_output_tokens: metadata.runtime_output_tokens,
+          runtime_cache_read_tokens: Map.get(metadata, :runtime_cache_read_tokens, 0),
+          runtime_cache_write_tokens: Map.get(metadata, :runtime_cache_write_tokens, 0),
+          runtime_total_tokens: metadata.runtime_total_tokens,
+          runtime_cost_total: Map.get(metadata, :runtime_cost_total, 0.0),
           turn_count: Map.get(metadata, :turn_count, 0),
           started_at: metadata.started_at,
-          last_codex_timestamp: metadata.last_codex_timestamp,
-          last_codex_message: metadata.last_codex_message,
-          last_codex_event: metadata.last_codex_event,
-          runtime_seconds: running_seconds(metadata.started_at, now)
+          last_runtime_timestamp: metadata.last_runtime_timestamp,
+          last_runtime_message: metadata.last_runtime_message,
+          last_runtime_event: metadata.last_runtime_event,
+          runtime_seconds: running_seconds(metadata.started_at, now),
+          worker_host: Map.get(metadata, :worker_host),
+          runtime_model_id: Map.get(metadata, :runtime_model_id),
+          runtime_provider: Map.get(metadata, :runtime_provider),
+          runtime_context_window: Map.get(metadata, :runtime_context_window),
+          runtime_context_usage_tokens: Map.get(metadata, :runtime_context_usage_tokens),
+          runtime_context_usage_percent: Map.get(metadata, :runtime_context_usage_percent),
+          runtime_thinking_level: Map.get(metadata, :runtime_thinking_level),
+          runtime_is_streaming: Map.get(metadata, :runtime_is_streaming),
+          runtime_is_compacting: Map.get(metadata, :runtime_is_compacting),
+          runtime_auto_compaction_enabled: Map.get(metadata, :runtime_auto_compaction_enabled),
+          runtime_pending_message_count: Map.get(metadata, :runtime_pending_message_count)
         }
       end)
 
@@ -1135,8 +1165,7 @@ defmodule SymphonyElixir.Orchestrator do
           due_in_ms: max(0, due_at_ms - now_ms),
           identifier: Map.get(retry, :identifier),
           error: Map.get(retry, :error),
-          worker_host: Map.get(retry, :worker_host),
-          workspace_path: Map.get(retry, :workspace_path)
+          worker_host: Map.get(retry, :worker_host)
         }
       end)
 
@@ -1144,8 +1173,8 @@ defmodule SymphonyElixir.Orchestrator do
      %{
        running: running,
        retrying: retrying,
-       codex_totals: state.codex_totals,
-       rate_limits: Map.get(state, :codex_rate_limits),
+       runtime_totals: state.runtime_totals,
+       rate_limits: Map.get(state, :runtime_rate_limits),
        polling: %{
          checking?: state.poll_check_in_progress == true,
          next_poll_in_ms: next_poll_in_ms(state.next_poll_due_at_ms, now_ms),
@@ -1169,48 +1198,98 @@ defmodule SymphonyElixir.Orchestrator do
      }, state}
   end
 
-  defp integrate_codex_update(running_entry, %{event: event, timestamp: timestamp} = update) do
+  defp integrate_runtime_update(running_entry, %{event: event, timestamp: timestamp} = update) do
     token_delta = extract_token_delta(running_entry, update)
-    codex_input_tokens = Map.get(running_entry, :codex_input_tokens, 0)
-    codex_output_tokens = Map.get(running_entry, :codex_output_tokens, 0)
-    codex_total_tokens = Map.get(running_entry, :codex_total_tokens, 0)
-    codex_app_server_pid = Map.get(running_entry, :codex_app_server_pid)
-    last_reported_input = Map.get(running_entry, :codex_last_reported_input_tokens, 0)
-    last_reported_output = Map.get(running_entry, :codex_last_reported_output_tokens, 0)
-    last_reported_total = Map.get(running_entry, :codex_last_reported_total_tokens, 0)
+    runtime_input_tokens = Map.get(running_entry, :runtime_input_tokens, 0)
+    runtime_output_tokens = Map.get(running_entry, :runtime_output_tokens, 0)
+    runtime_cache_read_tokens = Map.get(running_entry, :runtime_cache_read_tokens, 0)
+    runtime_cache_write_tokens = Map.get(running_entry, :runtime_cache_write_tokens, 0)
+    runtime_total_tokens = Map.get(running_entry, :runtime_total_tokens, 0)
+    runtime_cost_total = Map.get(running_entry, :runtime_cost_total, 0.0)
+    runtime_pid = Map.get(running_entry, :runtime_pid)
+    last_reported_input = Map.get(running_entry, :runtime_last_reported_input_tokens, 0)
+    last_reported_output = Map.get(running_entry, :runtime_last_reported_output_tokens, 0)
+    last_reported_cache_read = Map.get(running_entry, :runtime_last_reported_cache_read_tokens, 0)
+    last_reported_cache_write = Map.get(running_entry, :runtime_last_reported_cache_write_tokens, 0)
+    last_reported_total = Map.get(running_entry, :runtime_last_reported_total_tokens, 0)
+    last_reported_cost = Map.get(running_entry, :runtime_last_reported_cost_total, 0.0)
     turn_count = Map.get(running_entry, :turn_count, 0)
+    stats_only? = stats_only_update?(update)
+
+    base_updates = %{
+      session_id: session_id_for_update(running_entry.session_id, update),
+      runtime_pid: runtime_pid_for_update(runtime_pid, update),
+      runtime_input_tokens: runtime_input_tokens + token_delta.input_tokens,
+      runtime_output_tokens: runtime_output_tokens + token_delta.output_tokens,
+      runtime_cache_read_tokens: runtime_cache_read_tokens + token_delta.cache_read_tokens,
+      runtime_cache_write_tokens: runtime_cache_write_tokens + token_delta.cache_write_tokens,
+      runtime_total_tokens: runtime_total_tokens + token_delta.total_tokens,
+      runtime_cost_total: runtime_cost_total + token_delta.cost_total,
+      runtime_last_reported_input_tokens: max(last_reported_input, token_delta.input_reported),
+      runtime_last_reported_output_tokens: max(last_reported_output, token_delta.output_reported),
+      runtime_last_reported_cache_read_tokens: max(last_reported_cache_read, token_delta.cache_read_reported),
+      runtime_last_reported_cache_write_tokens: max(last_reported_cache_write, token_delta.cache_write_reported),
+      runtime_last_reported_total_tokens: max(last_reported_total, token_delta.total_reported),
+      runtime_last_reported_cost_total: max(last_reported_cost, token_delta.cost_reported),
+      turn_count: turn_count_for_update(turn_count, running_entry.session_id, update),
+      runtime_model_id: runtime_model_id_for_update(Map.get(running_entry, :runtime_model_id), update),
+      runtime_provider: runtime_provider_for_update(Map.get(running_entry, :runtime_provider), update),
+      runtime_context_window: runtime_context_window_for_update(Map.get(running_entry, :runtime_context_window), update),
+      runtime_context_usage_tokens:
+        runtime_context_usage_tokens_for_update(
+          Map.get(running_entry, :runtime_context_usage_tokens),
+          update
+        ),
+      runtime_context_usage_percent:
+        runtime_context_usage_percent_for_update(
+          Map.get(running_entry, :runtime_context_usage_percent),
+          update
+        ),
+      runtime_thinking_level: runtime_thinking_level_for_update(Map.get(running_entry, :runtime_thinking_level), update),
+      runtime_is_streaming: runtime_bool_for_update(Map.get(running_entry, :runtime_is_streaming), update, :is_streaming),
+      runtime_is_compacting: runtime_bool_for_update(Map.get(running_entry, :runtime_is_compacting), update, :is_compacting),
+      runtime_auto_compaction_enabled:
+        runtime_bool_for_update(
+          Map.get(running_entry, :runtime_auto_compaction_enabled),
+          update,
+          :auto_compaction_enabled
+        ),
+      runtime_pending_message_count:
+        runtime_pending_message_count_for_update(
+          Map.get(running_entry, :runtime_pending_message_count),
+          update
+        )
+    }
 
     {
-      Map.merge(running_entry, %{
-        last_codex_timestamp: timestamp,
-        last_codex_message: summarize_codex_update(update),
-        session_id: session_id_for_update(running_entry.session_id, update),
-        last_codex_event: event,
-        codex_app_server_pid: codex_app_server_pid_for_update(codex_app_server_pid, update),
-        codex_input_tokens: codex_input_tokens + token_delta.input_tokens,
-        codex_output_tokens: codex_output_tokens + token_delta.output_tokens,
-        codex_total_tokens: codex_total_tokens + token_delta.total_tokens,
-        codex_last_reported_input_tokens: max(last_reported_input, token_delta.input_reported),
-        codex_last_reported_output_tokens: max(last_reported_output, token_delta.output_reported),
-        codex_last_reported_total_tokens: max(last_reported_total, token_delta.total_reported),
-        turn_count: turn_count_for_update(turn_count, running_entry.session_id, update)
-      }),
+      Map.merge(
+        running_entry,
+        if stats_only? do
+          base_updates
+        else
+          Map.merge(base_updates, %{
+            last_runtime_timestamp: timestamp,
+            last_runtime_message: summarize_runtime_update(update),
+            last_runtime_event: event
+          })
+        end
+      ),
       token_delta
     }
   end
 
-  defp codex_app_server_pid_for_update(_existing, %{codex_app_server_pid: pid})
+  defp runtime_pid_for_update(_existing, %{runtime_pid: pid})
        when is_binary(pid),
        do: pid
 
-  defp codex_app_server_pid_for_update(_existing, %{codex_app_server_pid: pid})
+  defp runtime_pid_for_update(_existing, %{runtime_pid: pid})
        when is_integer(pid),
        do: Integer.to_string(pid)
 
-  defp codex_app_server_pid_for_update(_existing, %{codex_app_server_pid: pid}) when is_list(pid),
+  defp runtime_pid_for_update(_existing, %{runtime_pid: pid}) when is_list(pid),
     do: to_string(pid)
 
-  defp codex_app_server_pid_for_update(existing, _update), do: existing
+  defp runtime_pid_for_update(existing, _update), do: existing
 
   defp session_id_for_update(_existing, %{session_id: session_id}) when is_binary(session_id),
     do: session_id
@@ -1235,10 +1314,10 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp turn_count_for_update(_existing_count, _existing_session_id, _update), do: 0
 
-  defp summarize_codex_update(update) do
+  defp summarize_runtime_update(update) do
     %{
       event: update[:event],
-      message: update[:payload] || update[:raw],
+      message: update[:raw] || update[:payload],
       timestamp: update[:timestamp]
     }
   end
@@ -1277,21 +1356,28 @@ defmodule SymphonyElixir.Orchestrator do
   defp record_session_completion_totals(state, running_entry) when is_map(running_entry) do
     runtime_seconds = running_seconds(running_entry.started_at, DateTime.utc_now())
 
-    codex_totals =
+    runtime_totals =
       apply_token_delta(
-        state.codex_totals,
+        state.runtime_totals,
         %{
           input_tokens: 0,
           output_tokens: 0,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
           total_tokens: 0,
+          cost_total: 0.0,
           seconds_running: runtime_seconds
         }
       )
 
-    %{state | codex_totals: codex_totals}
+    %{state | runtime_totals: runtime_totals}
   end
 
   defp record_session_completion_totals(state, _running_entry), do: state
+
+  defp runtime_stall_timeout_ms do
+    Config.settings!().pi.stall_timeout_ms
+  end
 
   defp refresh_runtime_config(%State{} = state) do
     config = Config.settings!()
@@ -1312,40 +1398,46 @@ defmodule SymphonyElixir.Orchestrator do
     available_slots(state) > 0 and state_slots_available?(issue, state.running)
   end
 
-  defp apply_codex_token_delta(
-         %{codex_totals: codex_totals} = state,
+  defp apply_runtime_token_delta(
+         %{runtime_totals: runtime_totals} = state,
          %{input_tokens: input, output_tokens: output, total_tokens: total} = token_delta
        )
        when is_integer(input) and is_integer(output) and is_integer(total) do
-    %{state | codex_totals: apply_token_delta(codex_totals, token_delta)}
+    %{state | runtime_totals: apply_token_delta(runtime_totals, token_delta)}
   end
 
-  defp apply_codex_token_delta(state, _token_delta), do: state
+  defp apply_runtime_token_delta(state, _token_delta), do: state
 
-  defp apply_codex_rate_limits(%State{} = state, update) when is_map(update) do
+  defp apply_runtime_rate_limits(%State{} = state, update) when is_map(update) do
     case extract_rate_limits(update) do
       %{} = rate_limits ->
-        %{state | codex_rate_limits: rate_limits}
+        %{state | runtime_rate_limits: rate_limits}
 
       _ ->
         state
     end
   end
 
-  defp apply_codex_rate_limits(state, _update), do: state
+  defp apply_runtime_rate_limits(state, _update), do: state
 
-  defp apply_token_delta(codex_totals, token_delta) do
-    input_tokens = Map.get(codex_totals, :input_tokens, 0) + token_delta.input_tokens
-    output_tokens = Map.get(codex_totals, :output_tokens, 0) + token_delta.output_tokens
-    total_tokens = Map.get(codex_totals, :total_tokens, 0) + token_delta.total_tokens
+  defp apply_token_delta(runtime_totals, token_delta) do
+    input_tokens = Map.get(runtime_totals, :input_tokens, 0) + token_delta.input_tokens
+    output_tokens = Map.get(runtime_totals, :output_tokens, 0) + token_delta.output_tokens
+    cache_read_tokens = Map.get(runtime_totals, :cache_read_tokens, 0) + Map.get(token_delta, :cache_read_tokens, 0)
+    cache_write_tokens = Map.get(runtime_totals, :cache_write_tokens, 0) + Map.get(token_delta, :cache_write_tokens, 0)
+    total_tokens = Map.get(runtime_totals, :total_tokens, 0) + token_delta.total_tokens
+    cost_total = Map.get(runtime_totals, :cost_total, 0.0) + Map.get(token_delta, :cost_total, 0.0)
 
     seconds_running =
-      Map.get(codex_totals, :seconds_running, 0) + Map.get(token_delta, :seconds_running, 0)
+      Map.get(runtime_totals, :seconds_running, 0) + Map.get(token_delta, :seconds_running, 0)
 
     %{
       input_tokens: max(0, input_tokens),
       output_tokens: max(0, output_tokens),
+      cache_read_tokens: max(0, cache_read_tokens),
+      cache_write_tokens: max(0, cache_write_tokens),
       total_tokens: max(0, total_tokens),
+      cost_total: max(0.0, cost_total),
       seconds_running: max(0, seconds_running)
     }
   end
@@ -1359,30 +1451,49 @@ defmodule SymphonyElixir.Orchestrator do
         running_entry,
         :input,
         usage,
-        :codex_last_reported_input_tokens
+        :runtime_last_reported_input_tokens
       ),
       compute_token_delta(
         running_entry,
         :output,
         usage,
-        :codex_last_reported_output_tokens
+        :runtime_last_reported_output_tokens
+      ),
+      compute_token_delta(
+        running_entry,
+        :cache_read,
+        usage,
+        :runtime_last_reported_cache_read_tokens
+      ),
+      compute_token_delta(
+        running_entry,
+        :cache_write,
+        usage,
+        :runtime_last_reported_cache_write_tokens
       ),
       compute_token_delta(
         running_entry,
         :total,
         usage,
-        :codex_last_reported_total_tokens
-      )
+        :runtime_last_reported_total_tokens
+      ),
+      compute_cost_delta(running_entry, update, :runtime_last_reported_cost_total)
     }
     |> Tuple.to_list()
-    |> then(fn [input, output, total] ->
+    |> then(fn [input, output, cache_read, cache_write, total, cost] ->
       %{
         input_tokens: input.delta,
         output_tokens: output.delta,
+        cache_read_tokens: cache_read.delta,
+        cache_write_tokens: cache_write.delta,
         total_tokens: total.delta,
         input_reported: input.reported,
         output_reported: output.reported,
-        total_reported: total.reported
+        cache_read_reported: cache_read.reported,
+        cache_write_reported: cache_write.reported,
+        total_reported: total.reported,
+        cost_total: cost.delta,
+        cost_reported: cost.reported
       }
     end)
   end
@@ -1404,6 +1515,23 @@ defmodule SymphonyElixir.Orchestrator do
     }
   end
 
+  defp compute_cost_delta(running_entry, update, reported_key) do
+    next_total = extract_cost_total(update)
+    prev_reported = Map.get(running_entry, reported_key, 0.0)
+
+    delta =
+      if is_number(next_total) and next_total >= prev_reported do
+        next_total - prev_reported
+      else
+        0.0
+      end
+
+    %{
+      delta: max(delta, 0.0),
+      reported: if(is_number(next_total), do: next_total, else: prev_reported)
+    }
+  end
+
   defp extract_token_usage(update) do
     payloads = [
       update[:usage],
@@ -1414,7 +1542,8 @@ defmodule SymphonyElixir.Orchestrator do
       update
     ]
 
-    Enum.find_value(payloads, &absolute_token_usage_from_payload/1) ||
+    Enum.find_value(payloads, &direct_token_usage_from_payload/1) ||
+      Enum.find_value(payloads, &absolute_token_usage_from_payload/1) ||
       Enum.find_value(payloads, &turn_completed_usage_from_payload/1) ||
       %{}
   end
@@ -1428,12 +1557,91 @@ defmodule SymphonyElixir.Orchestrator do
       rate_limits_from_payload(update)
   end
 
+  defp extract_cost_total(update) when is_map(update) do
+    direct =
+      update[:cost_total] ||
+        Map.get(update, "cost_total") ||
+        map_at_path(update, [:cost, :total]) ||
+        map_at_path(update, ["cost", "total"]) ||
+        map_at_path(update, [:payload, :cost, :total]) ||
+        map_at_path(update, ["payload", "cost", "total"])
+
+    if is_number(direct), do: direct
+  end
+
+  defp extract_cost_total(_update), do: nil
+
+  defp stats_only_update?(%{event: :runtime_snapshot}), do: true
+  defp stats_only_update?(_update), do: false
+
+  defp runtime_model_id_for_update(_existing, %{runtime_state: %{model_id: model_id}})
+       when is_binary(model_id),
+       do: model_id
+
+  defp runtime_model_id_for_update(existing, _update), do: existing
+
+  defp runtime_provider_for_update(_existing, %{runtime_state: %{provider: provider}})
+       when is_binary(provider),
+       do: provider
+
+  defp runtime_provider_for_update(existing, _update), do: existing
+
+  defp runtime_context_window_for_update(_existing, %{runtime_state: %{context_window: context_window}})
+       when is_integer(context_window) and context_window > 0,
+       do: context_window
+
+  defp runtime_context_window_for_update(existing, _update), do: existing
+
+  defp runtime_context_usage_tokens_for_update(existing, %{runtime_state: runtime_state}) when is_map(runtime_state) do
+    case Map.get(runtime_state, :context_usage_tokens, :missing) do
+      count when is_integer(count) and count >= 0 -> count
+      nil -> nil
+      :missing -> existing
+      _other -> existing
+    end
+  end
+
+  defp runtime_context_usage_tokens_for_update(existing, _update), do: existing
+
+  defp runtime_context_usage_percent_for_update(existing, %{runtime_state: runtime_state}) when is_map(runtime_state) do
+    case Map.get(runtime_state, :context_usage_percent, :missing) do
+      percent when is_number(percent) and percent >= 0 -> percent
+      nil -> nil
+      :missing -> existing
+      _other -> existing
+    end
+  end
+
+  defp runtime_context_usage_percent_for_update(existing, _update), do: existing
+
+  defp runtime_thinking_level_for_update(_existing, %{runtime_state: %{thinking_level: level}})
+       when is_binary(level),
+       do: level
+
+  defp runtime_thinking_level_for_update(existing, _update), do: existing
+
+  defp runtime_bool_for_update(existing, %{runtime_state: runtime_state}, key)
+       when is_map(runtime_state) do
+    value = Map.get(runtime_state, key)
+    string_value = Map.get(runtime_state, Atom.to_string(key))
+
+    cond do
+      is_boolean(value) -> value
+      is_boolean(string_value) -> string_value
+      true -> existing
+    end
+  end
+
+  defp runtime_bool_for_update(existing, _update, _key), do: existing
+
+  defp runtime_pending_message_count_for_update(_existing, %{runtime_state: %{pending_message_count: count}})
+       when is_integer(count) and count >= 0,
+       do: count
+
+  defp runtime_pending_message_count_for_update(existing, _update), do: existing
+
   defp absolute_token_usage_from_payload(payload) when is_map(payload) do
     absolute_paths = [
-      ["params", "msg", "payload", "info", "total_token_usage"],
-      [:params, :msg, :payload, :info, :total_token_usage],
-      ["params", "msg", "info", "total_token_usage"],
-      [:params, :msg, :info, :total_token_usage],
       ["params", "tokenUsage", "total"],
       [:params, :tokenUsage, :total],
       ["tokenUsage", "total"],
@@ -1444,6 +1652,12 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp absolute_token_usage_from_payload(_payload), do: nil
+
+  defp direct_token_usage_from_payload(payload) when is_map(payload) do
+    if integer_token_map?(payload), do: payload
+  end
+
+  defp direct_token_usage_from_payload(_payload), do: nil
 
   defp turn_completed_usage_from_payload(payload) when is_map(payload) do
     method = Map.get(payload, "method") || Map.get(payload, :method)
@@ -1619,6 +1833,32 @@ defmodule SymphonyElixir.Orchestrator do
         :total,
         "totalTokens",
         :totalTokens
+      ])
+
+  defp get_token_usage(usage, :cache_read),
+    do:
+      payload_get(usage, [
+        "cache_read_tokens",
+        :cache_read_tokens,
+        "cacheReadTokens",
+        :cacheReadTokens,
+        "cacheRead",
+        :cacheRead,
+        "cache_read",
+        :cache_read
+      ])
+
+  defp get_token_usage(usage, :cache_write),
+    do:
+      payload_get(usage, [
+        "cache_write_tokens",
+        :cache_write_tokens,
+        "cacheWriteTokens",
+        :cacheWriteTokens,
+        "cacheWrite",
+        :cacheWrite,
+        "cache_write",
+        :cache_write
       ])
 
   defp payload_get(payload, fields) when is_list(fields) do

@@ -19,7 +19,7 @@ defmodule SymphonyElixirWeb.Presenter do
           },
           running: Enum.map(snapshot.running, &running_entry_payload/1),
           retrying: Enum.map(snapshot.retrying, &retry_entry_payload/1),
-          codex_totals: snapshot.codex_totals,
+          runtime_totals: snapshot.runtime_totals,
           rate_limits: snapshot.rate_limits
         }
 
@@ -66,8 +66,7 @@ defmodule SymphonyElixirWeb.Presenter do
       issue_id: issue_id_from_entries(running, retry),
       status: issue_status(running, retry),
       workspace: %{
-        path: workspace_path(issue_identifier, running, retry),
-        host: workspace_host(running, retry)
+        path: Path.join(Config.settings!().workspace.root, issue_identifier)
       },
       attempts: %{
         restart_count: restart_count(retry),
@@ -76,7 +75,7 @@ defmodule SymphonyElixirWeb.Presenter do
       running: running && running_issue_payload(running),
       retry: retry && retry_issue_payload(retry),
       logs: %{
-        codex_session_logs: []
+        runtime_session_logs: []
       },
       recent_events: (running && recent_events_payload(running)) || [],
       last_error: retry && retry.error,
@@ -96,24 +95,27 @@ defmodule SymphonyElixirWeb.Presenter do
   defp issue_status(_running, _retry), do: "running"
 
   defp running_entry_payload(entry) do
-    %{
+    payload = %{
       issue_id: entry.issue_id,
       issue_identifier: entry.identifier,
       state: entry.state,
-      worker_host: Map.get(entry, :worker_host),
-      workspace_path: Map.get(entry, :workspace_path),
       session_id: entry.session_id,
       turn_count: Map.get(entry, :turn_count, 0),
-      last_event: entry.last_codex_event,
-      last_message: summarize_message(entry.last_codex_message),
+      last_event: entry.last_runtime_event,
+      last_message: summarize_message(entry.last_runtime_message),
       started_at: iso8601(entry.started_at),
-      last_event_at: iso8601(entry.last_codex_timestamp),
+      last_event_at: iso8601(entry.last_runtime_timestamp),
       tokens: %{
-        input_tokens: entry.codex_input_tokens,
-        output_tokens: entry.codex_output_tokens,
-        total_tokens: entry.codex_total_tokens
+        input_tokens: entry.runtime_input_tokens,
+        output_tokens: entry.runtime_output_tokens,
+        total_tokens: entry.runtime_total_tokens
       }
     }
+
+    payload
+    |> maybe_put_cache_tokens(Map.get(entry, :runtime_cache_read_tokens, 0), Map.get(entry, :runtime_cache_write_tokens, 0))
+    |> maybe_put_cost_total(Map.get(entry, :runtime_cost_total, 0.0))
+    |> maybe_put_runtime_details(entry)
   end
 
   defp retry_entry_payload(entry) do
@@ -122,64 +124,86 @@ defmodule SymphonyElixirWeb.Presenter do
       issue_identifier: entry.identifier,
       attempt: entry.attempt,
       due_at: due_at_iso8601(entry.due_in_ms),
-      error: entry.error,
-      worker_host: Map.get(entry, :worker_host),
-      workspace_path: Map.get(entry, :workspace_path)
+      error: entry.error
     }
   end
 
   defp running_issue_payload(running) do
-    %{
-      worker_host: Map.get(running, :worker_host),
-      workspace_path: Map.get(running, :workspace_path),
+    payload = %{
       session_id: running.session_id,
       turn_count: Map.get(running, :turn_count, 0),
       state: running.state,
       started_at: iso8601(running.started_at),
-      last_event: running.last_codex_event,
-      last_message: summarize_message(running.last_codex_message),
-      last_event_at: iso8601(running.last_codex_timestamp),
+      last_event: running.last_runtime_event,
+      last_message: summarize_message(running.last_runtime_message),
+      last_event_at: iso8601(running.last_runtime_timestamp),
       tokens: %{
-        input_tokens: running.codex_input_tokens,
-        output_tokens: running.codex_output_tokens,
-        total_tokens: running.codex_total_tokens
+        input_tokens: running.runtime_input_tokens,
+        output_tokens: running.runtime_output_tokens,
+        total_tokens: running.runtime_total_tokens
       }
     }
+
+    payload
+    |> maybe_put_cache_tokens(Map.get(running, :runtime_cache_read_tokens, 0), Map.get(running, :runtime_cache_write_tokens, 0))
+    |> maybe_put_cost_total(Map.get(running, :runtime_cost_total, 0.0))
+    |> maybe_put_runtime_details(running)
   end
 
   defp retry_issue_payload(retry) do
     %{
       attempt: retry.attempt,
       due_at: due_at_iso8601(retry.due_in_ms),
-      error: retry.error,
-      worker_host: Map.get(retry, :worker_host),
-      workspace_path: Map.get(retry, :workspace_path)
+      error: retry.error
     }
-  end
-
-  defp workspace_path(issue_identifier, running, retry) do
-    (running && Map.get(running, :workspace_path)) ||
-      (retry && Map.get(retry, :workspace_path)) ||
-      Path.join(Config.settings!().workspace.root, issue_identifier)
-  end
-
-  defp workspace_host(running, retry) do
-    (running && Map.get(running, :worker_host)) || (retry && Map.get(retry, :worker_host))
   end
 
   defp recent_events_payload(running) do
     [
       %{
-        at: iso8601(running.last_codex_timestamp),
-        event: running.last_codex_event,
-        message: summarize_message(running.last_codex_message)
+        at: iso8601(running.last_runtime_timestamp),
+        event: running.last_runtime_event,
+        message: summarize_message(running.last_runtime_message)
       }
     ]
     |> Enum.reject(&is_nil(&1.at))
   end
 
   defp summarize_message(nil), do: nil
-  defp summarize_message(message), do: StatusDashboard.humanize_codex_message(message)
+  defp summarize_message(message), do: StatusDashboard.humanize_runtime_message(message)
+
+  defp maybe_put_cache_tokens(payload, cache_read, cache_write)
+       when is_integer(cache_read) and cache_read == 0 and is_integer(cache_write) and cache_write == 0,
+       do: payload
+
+  defp maybe_put_cache_tokens(payload, cache_read, cache_write) do
+    put_in(payload, [:tokens, :cache_read_tokens], cache_read || 0)
+    |> put_in([:tokens, :cache_write_tokens], cache_write || 0)
+  end
+
+  defp maybe_put_cost_total(payload, cost_total) when is_number(cost_total) and cost_total > 0, do: Map.put(payload, :cost_total, cost_total)
+  defp maybe_put_cost_total(payload, _cost_total), do: payload
+
+  defp maybe_put_runtime_details(payload, source) do
+    runtime = %{
+      model_id: Map.get(source, :runtime_model_id),
+      provider: Map.get(source, :runtime_provider),
+      context_window: Map.get(source, :runtime_context_window),
+      context_usage_tokens: Map.get(source, :runtime_context_usage_tokens),
+      context_usage_percent: Map.get(source, :runtime_context_usage_percent),
+      thinking_level: Map.get(source, :runtime_thinking_level),
+      is_streaming: Map.get(source, :runtime_is_streaming),
+      is_compacting: Map.get(source, :runtime_is_compacting),
+      auto_compaction_enabled: Map.get(source, :runtime_auto_compaction_enabled),
+      pending_message_count: Map.get(source, :runtime_pending_message_count)
+    }
+
+    if Enum.any?(runtime, fn {_key, value} -> not is_nil(value) end) do
+      Map.put(payload, :runtime, runtime)
+    else
+      payload
+    end
+  end
 
   defp due_at_iso8601(due_in_ms) when is_integer(due_in_ms) do
     DateTime.utc_now()

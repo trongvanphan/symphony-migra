@@ -5,6 +5,8 @@ defmodule Mix.Tasks.Workspace.BeforeRemoveTest do
 
   import ExUnit.CaptureIO
 
+  @default_repo "dzmbs/symphony-pi"
+
   setup do
     Mix.Task.reenable("workspace.before_remove")
     :ok
@@ -92,10 +94,10 @@ defmodule Mix.Tasks.Workspace.BeforeRemoveTest do
         log = File.read!(log_path)
 
         assert log =~
-                 "pr list --repo openai/symphony --head feature/workpad --state open --json number --jq .[].number"
+                 "pr list --repo #{@default_repo} --head feature/workpad --state open --json number --jq .[].number"
 
-        assert log =~ "pr close 101 --repo openai/symphony"
-        assert log =~ "pr close 102 --repo openai/symphony"
+        assert log =~ "pr close 101 --repo #{@default_repo}"
+        assert log =~ "pr close 102 --repo #{@default_repo}"
       end
     )
   end
@@ -115,9 +117,12 @@ defmodule Mix.Tasks.Workspace.BeforeRemoveTest do
       log = File.read!(log_path)
 
       assert log =~ "auth status"
-      assert log =~ "pr list --repo openai/symphony --head feature/workpad --state open --json number --jq .[].number"
-      assert log =~ "pr close 101 --repo openai/symphony"
-      assert log =~ "pr close 102 --repo openai/symphony"
+
+      assert log =~
+               "pr list --repo #{@default_repo} --head feature/workpad --state open --json number --jq .[].number"
+
+      assert log =~ "pr close 101 --repo #{@default_repo}"
+      assert log =~ "pr close 102 --repo #{@default_repo}"
 
       {second_output, error_output} =
         capture_task_output(fn ->
@@ -161,8 +166,11 @@ defmodule Mix.Tasks.Workspace.BeforeRemoveTest do
         assert error_output =~ "Failed to close PR #102 for branch feature/no-output: exit 17"
         refute error_output =~ "output="
         log = File.read!(log_path)
-        assert log =~ "pr list --repo openai/symphony --head feature/no-output --state open --json number --jq .[].number"
-        assert log =~ "pr close 102 --repo openai/symphony"
+
+        assert log =~
+                 "pr list --repo #{@default_repo} --head feature/no-output --state open --json number --jq .[].number"
+
+        assert log =~ "pr close 102 --repo #{@default_repo}"
       end
     )
   end
@@ -195,7 +203,7 @@ defmodule Mix.Tasks.Workspace.BeforeRemoveTest do
         assert log =~ "auth status"
 
         assert log =~
-                 "pr list --repo openai/symphony --head feature/list-fails --state open --json number --jq .[].number"
+                 "pr list --repo #{@default_repo} --head feature/list-fails --state open --json number --jq .[].number"
 
         refute log =~ "pr close"
       end

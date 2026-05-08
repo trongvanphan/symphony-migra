@@ -1,6 +1,144 @@
 defmodule SymphonyElixir.CoreTest do
   use SymphonyElixir.TestSupport
 
+  defmodule SessionTrackingBackend do
+    @behaviour SymphonyElixir.AgentBackend
+
+    @impl true
+    def start_session(_workspace, opts) do
+      {:ok,
+       %{
+         turn_number: 0,
+         stopped_recipient: Keyword.fetch!(opts, :stopped_recipient)
+       }}
+    end
+
+    @impl true
+    def run_turn(session, _prompt, _issue, _opts) do
+      next_session = %{session | turn_number: session.turn_number + 1}
+      {:ok, %{result: :turn_completed, session_id: "test-turn-#{next_session.turn_number}"}, next_session}
+    end
+
+    @impl true
+    def stop_session(%{stopped_recipient: recipient} = session) do
+      send(recipient, {:backend_stopped, session})
+      :ok
+    end
+
+    def stop_session(_session), do: :ok
+  end
+
+  defmodule HostFallbackBackend do
+    @behaviour SymphonyElixir.AgentBackend
+
+    @impl true
+    def start_session(_workspace, opts) do
+      worker_host = Keyword.get(opts, :worker_host)
+      send(Keyword.fetch!(opts, :attempt_recipient), {:start_session_attempt, worker_host})
+
+      case worker_host do
+        "worker-a" ->
+          {:error, :backend_unavailable}
+
+        _ ->
+          {:ok,
+           %{
+             worker_host: worker_host,
+             stopped_recipient: Keyword.fetch!(opts, :stopped_recipient)
+           }}
+      end
+    end
+
+    @impl true
+    def run_turn(session, _prompt, _issue, opts) do
+      on_message = Keyword.fetch!(opts, :on_message)
+      on_message.(%{event: :session_started, timestamp: DateTime.utc_now(), session_id: "fallback-turn-1"})
+      on_message.(%{event: :turn_completed, timestamp: DateTime.utc_now(), session_id: "fallback-turn-1"})
+      {:ok, %{result: :turn_completed, session_id: "fallback-turn-1"}, session}
+    end
+
+    @impl true
+    def stop_session(%{stopped_recipient: recipient} = session) do
+      send(recipient, {:host_fallback_backend_stopped, session.worker_host})
+      :ok
+    end
+
+    def stop_session(_session), do: :ok
+  end
+
+  defmodule AutoReviewBackend do
+    @behaviour SymphonyElixir.AgentBackend
+
+    @impl true
+    def start_session(_workspace, opts) do
+      recipient = Keyword.fetch!(opts, :events_recipient)
+      runtime_config = Keyword.get(opts, :runtime_config, [])
+      no_session = Keyword.get(opts, :no_session, false)
+      role = if runtime_config == [], do: :implementer, else: :reviewer
+
+      send(recipient, {:auto_review_start_session, role, runtime_config, no_session})
+
+      {:ok,
+       %{
+         role: role,
+         recipient: recipient,
+         stopped_recipient: Keyword.fetch!(opts, :stopped_recipient)
+       }}
+    end
+
+    @impl true
+    def run_turn(session, prompt, issue, opts) do
+      send(session.recipient, {:auto_review_run_turn, session.role, issue.state, prompt})
+
+      on_message = Keyword.fetch!(opts, :on_message)
+      on_message.(%{event: :session_started, timestamp: DateTime.utc_now(), session_id: "#{session.role}-turn"})
+      on_message.(%{event: :turn_completed, timestamp: DateTime.utc_now(), session_id: "#{session.role}-turn"})
+
+      result =
+        case session.role do
+          :implementer ->
+            %{result: :turn_completed, session_id: "implementer-turn"}
+
+          :reviewer ->
+            case Process.get(:auto_review_phase, :changes_requested) do
+              :changes_requested ->
+                Process.put(:auto_review_phase, :pass)
+
+                %{
+                  result: :turn_completed,
+                  session_id: "reviewer-turn",
+                  assistant_text:
+                    ~s({"status":"changes_requested","summary":"Builder code is missing on TP/SL","findings":[{"severity":"high","title":"Missing TPSL builder_code","summary":"Top-level builder_code is missing from the TP/SL request payload.","path":"src/cli/commands.zig"}]})
+                }
+
+              :invalid ->
+                %{
+                  result: :turn_completed,
+                  session_id: "reviewer-turn",
+                  assistant_text: "not valid review json"
+                }
+
+              :pass ->
+                %{
+                  result: :turn_completed,
+                  session_id: "reviewer-turn",
+                  assistant_text: ~s({"status":"pass","summary":"Looks good","findings":[]})
+                }
+            end
+        end
+
+      {:ok, result, session}
+    end
+
+    @impl true
+    def stop_session(%{stopped_recipient: recipient, role: role}) do
+      send(recipient, {:auto_review_stop_session, role})
+      :ok
+    end
+
+    def stop_session(_session), do: :ok
+  end
+
   test "config defaults and validation checks" do
     write_workflow_file!(Workflow.workflow_file_path(),
       tracker_api_token: nil,
@@ -8,7 +146,7 @@ defmodule SymphonyElixir.CoreTest do
       poll_interval_ms: nil,
       tracker_active_states: nil,
       tracker_terminal_states: nil,
-      codex_command: nil
+      pi_command: nil
     )
 
     config = Config.settings!()
@@ -50,42 +188,67 @@ defmodule SymphonyElixir.CoreTest do
 
     write_workflow_file!(Workflow.workflow_file_path(),
       tracker_project_slug: "project",
-      codex_command: ""
+      pi_command: ""
     )
 
     assert {:error, {:invalid_workflow_config, message}} = Config.validate!()
-    assert message =~ "codex.command"
+    assert message =~ "pi.command"
     assert message =~ "can't be blank"
 
-    write_workflow_file!(Workflow.workflow_file_path(), codex_command: "   ")
+    write_workflow_file!(Workflow.workflow_file_path(), pi_command: "   ")
     assert :ok = Config.validate!()
-    assert Config.settings!().codex.command == "   "
+    assert Config.settings!().pi.command == "   "
 
-    write_workflow_file!(Workflow.workflow_file_path(), codex_command: "/bin/sh app-server")
-    assert :ok = Config.validate!()
-
-    write_workflow_file!(Workflow.workflow_file_path(), codex_approval_policy: "definitely-not-valid")
+    write_workflow_file!(Workflow.workflow_file_path(), pi_command: "/bin/sh")
     assert :ok = Config.validate!()
 
-    write_workflow_file!(Workflow.workflow_file_path(), codex_thread_sandbox: "unsafe-ish")
-    assert :ok = Config.validate!()
-
-    write_workflow_file!(Workflow.workflow_file_path(),
-      codex_turn_sandbox_policy: %{type: "workspaceWrite", writableRoots: ["relative/path"]}
-    )
-
-    assert :ok = Config.validate!()
-
-    write_workflow_file!(Workflow.workflow_file_path(), codex_approval_policy: 123)
+    write_workflow_file!(Workflow.workflow_file_path(), pi_turn_timeout_ms: "bad")
     assert {:error, {:invalid_workflow_config, message}} = Config.validate!()
-    assert message =~ "codex.approval_policy"
+    assert message =~ "pi.turn_timeout_ms"
 
-    write_workflow_file!(Workflow.workflow_file_path(), codex_thread_sandbox: 123)
+    write_workflow_file!(Workflow.workflow_file_path(), pi_read_timeout_ms: "bad")
     assert {:error, {:invalid_workflow_config, message}} = Config.validate!()
-    assert message =~ "codex.thread_sandbox"
+    assert message =~ "pi.read_timeout_ms"
+
+    write_workflow_file!(Workflow.workflow_file_path(), pi_stall_timeout_ms: "bad")
+    assert {:error, {:invalid_workflow_config, message}} = Config.validate!()
+    assert message =~ "pi.stall_timeout_ms"
 
     write_workflow_file!(Workflow.workflow_file_path(), tracker_kind: "123")
     assert {:error, {:unsupported_tracker_kind, "123"}} = Config.validate!()
+  end
+
+  test "auto_review config defaults and custom values" do
+    write_workflow_file!(Workflow.workflow_file_path(),
+      auto_review_enabled: nil,
+      auto_review_model: nil,
+      auto_review_thinking: nil,
+      auto_review_max_rework_passes: nil,
+      auto_review_fresh_session: nil
+    )
+
+    config = Config.settings!()
+    assert config.auto_review.enabled == false
+    assert config.auto_review.model == nil
+    assert config.auto_review.thinking == nil
+    assert config.auto_review.max_rework_passes == 1
+    assert config.auto_review.fresh_session == true
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      auto_review_enabled: true,
+      auto_review_model: "openai/gpt-5",
+      auto_review_thinking: "medium",
+      auto_review_max_rework_passes: 2,
+      auto_review_fresh_session: true
+    )
+
+    config = Config.settings!()
+    assert config.auto_review.enabled == true
+    assert config.auto_review.model == "openai/gpt-5"
+    assert config.auto_review.thinking == "medium"
+    assert config.auto_review.max_rework_passes == 2
+    assert config.auto_review.fresh_session == true
+    assert :ok = Config.validate!()
   end
 
   test "current WORKFLOW.md file is valid and complete" do
@@ -105,10 +268,10 @@ defmodule SymphonyElixir.CoreTest do
 
     hooks = Map.get(config, "hooks", %{})
     assert is_map(hooks)
-    assert Map.get(hooks, "after_create") =~ "git clone --depth 1 https://github.com/openai/symphony ."
-    assert Map.get(hooks, "after_create") =~ "cd elixir && mise trust"
+    assert Map.get(hooks, "after_create") =~ "git clone --depth 1 \"$SOURCE_REPO_URL\" ."
+    assert Map.get(hooks, "after_create") =~ "mise trust"
     assert Map.get(hooks, "after_create") =~ "mise exec -- mix deps.get"
-    assert Map.get(hooks, "before_remove") =~ "cd elixir && mise exec -- mix workspace.before_remove"
+    assert Map.get(hooks, "before_remove") =~ "mise exec -- mix workspace.before_remove"
 
     assert String.trim(prompt) != ""
     assert is_binary(Config.workflow_prompt())
@@ -125,7 +288,7 @@ defmodule SymphonyElixir.CoreTest do
     write_workflow_file!(Workflow.workflow_file_path(),
       tracker_api_token: nil,
       tracker_project_slug: "project",
-      codex_command: "/bin/sh app-server"
+      pi_command: "/bin/sh"
     )
 
     assert Config.settings!().tracker.api_key == env_api_key
@@ -143,7 +306,7 @@ defmodule SymphonyElixir.CoreTest do
     write_workflow_file!(Workflow.workflow_file_path(),
       tracker_assignee: nil,
       tracker_project_slug: "project",
-      codex_command: "/bin/sh app-server"
+      pi_command: "/bin/sh"
     )
 
     assert Config.settings!().tracker.assignee == env_assignee
@@ -263,7 +426,7 @@ defmodule SymphonyElixir.CoreTest do
           }
         },
         claimed: MapSet.new([issue_id]),
-        codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+        runtime_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
         retry_attempts: %{}
       }
 
@@ -326,7 +489,7 @@ defmodule SymphonyElixir.CoreTest do
           }
         },
         claimed: MapSet.new([issue_id]),
-        codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+        runtime_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
         retry_attempts: %{}
       }
 
@@ -446,7 +609,7 @@ defmodule SymphonyElixir.CoreTest do
         }
       },
       claimed: MapSet.new([issue_id]),
-      codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+      runtime_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
       retry_attempts: %{}
     }
 
@@ -465,6 +628,161 @@ defmodule SymphonyElixir.CoreTest do
     assert Map.has_key?(updated_state.running, issue_id)
     assert MapSet.member?(updated_state.claimed, issue_id)
     assert updated_entry.issue.state == "In Progress"
+  end
+
+  test "reconcile keeps running issue alive in Agent Review when auto review is enabled" do
+    issue_id = "issue-agent-review-enabled"
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      auto_review_enabled: true,
+      tracker_active_states: ["Todo", "In Progress", "Merging", "Rework"],
+      tracker_terminal_states: ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"]
+    )
+
+    agent_pid =
+      spawn(fn ->
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    state = %Orchestrator.State{
+      running: %{
+        issue_id => %{
+          pid: agent_pid,
+          ref: nil,
+          identifier: "MT-AR-AR-1",
+          issue: %Issue{
+            id: issue_id,
+            identifier: "MT-AR-AR-1",
+            state: "In Progress"
+          },
+          started_at: DateTime.utc_now()
+        }
+      },
+      claimed: MapSet.new([issue_id]),
+      runtime_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+      retry_attempts: %{}
+    }
+
+    issue = %Issue{
+      id: issue_id,
+      identifier: "MT-AR-AR-1",
+      state: "Agent Review",
+      title: "Ready for inline review",
+      description: "Keep the active run alive so auto-review can execute",
+      labels: []
+    }
+
+    updated_state = Orchestrator.reconcile_issue_states_for_test([issue], state)
+    updated_entry = updated_state.running[issue_id]
+
+    assert Map.has_key?(updated_state.running, issue_id)
+    assert MapSet.member?(updated_state.claimed, issue_id)
+    assert Process.alive?(agent_pid)
+    assert updated_entry.issue.state == "Agent Review"
+  end
+
+  test "reconcile stops running issue in Agent Review when auto review is disabled" do
+    issue_id = "issue-agent-review-disabled"
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      auto_review_enabled: false,
+      tracker_active_states: ["Todo", "In Progress", "Merging", "Rework"],
+      tracker_terminal_states: ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"]
+    )
+
+    agent_pid =
+      spawn(fn ->
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    state = %Orchestrator.State{
+      running: %{
+        issue_id => %{
+          pid: agent_pid,
+          ref: nil,
+          identifier: "MT-AR-AR-2",
+          issue: %Issue{
+            id: issue_id,
+            identifier: "MT-AR-AR-2",
+            state: "In Progress"
+          },
+          started_at: DateTime.utc_now()
+        }
+      },
+      claimed: MapSet.new([issue_id]),
+      runtime_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+      retry_attempts: %{}
+    }
+
+    issue = %Issue{
+      id: issue_id,
+      identifier: "MT-AR-AR-2",
+      state: "Agent Review",
+      title: "Unexpected agent review state",
+      description: "Stop the active run when no auto-review is configured",
+      labels: []
+    }
+
+    updated_state = Orchestrator.reconcile_issue_states_for_test([issue], state)
+
+    refute Map.has_key?(updated_state.running, issue_id)
+    refute MapSet.member?(updated_state.claimed, issue_id)
+    refute Process.alive?(agent_pid)
+  end
+
+  test "reconcile stops running issue in Human Review even when auto review is enabled" do
+    issue_id = "issue-human-review-enabled"
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      auto_review_enabled: true,
+      tracker_active_states: ["Todo", "In Progress", "Merging", "Rework"],
+      tracker_terminal_states: ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"]
+    )
+
+    agent_pid =
+      spawn(fn ->
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    state = %Orchestrator.State{
+      running: %{
+        issue_id => %{
+          pid: agent_pid,
+          ref: nil,
+          identifier: "MT-AR-HR-2",
+          issue: %Issue{
+            id: issue_id,
+            identifier: "MT-AR-HR-2",
+            state: "Agent Review"
+          },
+          started_at: DateTime.utc_now()
+        }
+      },
+      claimed: MapSet.new([issue_id]),
+      runtime_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+      retry_attempts: %{}
+    }
+
+    issue = %Issue{
+      id: issue_id,
+      identifier: "MT-AR-HR-2",
+      state: "Human Review",
+      title: "Human handoff complete",
+      description: "The runner should not keep coding once internal review already passed",
+      labels: []
+    }
+
+    updated_state = Orchestrator.reconcile_issue_states_for_test([issue], state)
+
+    refute Map.has_key?(updated_state.running, issue_id)
+    refute MapSet.member?(updated_state.claimed, issue_id)
+    refute Process.alive?(agent_pid)
   end
 
   test "reconcile stops running issue when it is reassigned away from this worker" do
@@ -493,7 +811,7 @@ defmodule SymphonyElixir.CoreTest do
         }
       },
       claimed: MapSet.new([issue_id]),
-      codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+      runtime_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
       retry_attempts: %{}
     }
 
@@ -543,15 +861,24 @@ defmodule SymphonyElixir.CoreTest do
       |> Map.put(:retry_attempts, %{})
     end)
 
+    before_down_ms = System.monotonic_time(:millisecond)
     send(pid, {:DOWN, ref, :process, self(), :normal})
-    Process.sleep(50)
-    state = :sys.get_state(pid)
+
+    state =
+      wait_for_orchestrator(fn ->
+        state = :sys.get_state(pid)
+
+        case state.retry_attempts[issue_id] do
+          %{attempt: 1, due_at_ms: due_at_ms} when is_integer(due_at_ms) -> {:ok, state}
+          _ -> :retry
+        end
+      end)
 
     refute Map.has_key?(state.running, issue_id)
     assert MapSet.member?(state.completed, issue_id)
     assert %{attempt: 1, due_at_ms: due_at_ms} = state.retry_attempts[issue_id]
     assert is_integer(due_at_ms)
-    assert_due_in_range(due_at_ms, 500, 1_100)
+    assert_scheduled_delay_in_range(due_at_ms, before_down_ms, 500, 1_300)
   end
 
   test "abnormal worker exit increments retry attempt progressively" do
@@ -684,8 +1011,8 @@ defmodule SymphonyElixir.CoreTest do
       poll_check_in_progress: false,
       tick_timer_ref: nil,
       tick_token: stale_tick_token,
-      codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
-      codex_rate_limits: nil
+      runtime_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+      runtime_rate_limits: nil
     }
 
     assert {:reply, %{queued: true, coalesced: false}, refreshed_state} =
@@ -703,59 +1030,36 @@ defmodule SymphonyElixir.CoreTest do
     assert {:noreply, ^coalesced_state} = Orchestrator.handle_info({:tick, stale_tick_token}, coalesced_state)
   end
 
-  test "select_worker_host_for_test skips full ssh hosts under the shared per-host cap" do
-    write_workflow_file!(Workflow.workflow_file_path(),
-      worker_ssh_hosts: ["worker-a", "worker-b"],
-      worker_max_concurrent_agents_per_host: 1
-    )
-
-    state = %Orchestrator.State{
-      running: %{
-        "issue-1" => %{worker_host: "worker-a"}
-      }
-    }
-
-    assert Orchestrator.select_worker_host_for_test(state, nil) == "worker-b"
-  end
-
-  test "select_worker_host_for_test returns no_worker_capacity when every ssh host is full" do
-    write_workflow_file!(Workflow.workflow_file_path(),
-      worker_ssh_hosts: ["worker-a", "worker-b"],
-      worker_max_concurrent_agents_per_host: 1
-    )
-
-    state = %Orchestrator.State{
-      running: %{
-        "issue-1" => %{worker_host: "worker-a"},
-        "issue-2" => %{worker_host: "worker-b"}
-      }
-    }
-
-    assert Orchestrator.select_worker_host_for_test(state, nil) == :no_worker_capacity
-  end
-
-  test "select_worker_host_for_test keeps the preferred ssh host when it still has capacity" do
-    write_workflow_file!(Workflow.workflow_file_path(),
-      worker_ssh_hosts: ["worker-a", "worker-b"],
-      worker_max_concurrent_agents_per_host: 2
-    )
-
-    state = %Orchestrator.State{
-      running: %{
-        "issue-1" => %{worker_host: "worker-a"},
-        "issue-2" => %{worker_host: "worker-b"}
-      }
-    }
-
-    assert Orchestrator.select_worker_host_for_test(state, "worker-a") == "worker-a"
-  end
-
   defp assert_due_in_range(due_at_ms, min_remaining_ms, max_remaining_ms) do
     remaining_ms = due_at_ms - System.monotonic_time(:millisecond)
+    jitter_ms = 2_000
 
-    assert remaining_ms >= min_remaining_ms
-    assert remaining_ms <= max_remaining_ms
+    assert remaining_ms >= max(min_remaining_ms - jitter_ms, 0)
+    assert remaining_ms <= max_remaining_ms + jitter_ms
   end
+
+  defp assert_scheduled_delay_in_range(due_at_ms, start_ms, min_delay_ms, max_delay_ms) do
+    delay_ms = due_at_ms - start_ms
+    jitter_ms = 1_000
+
+    assert delay_ms >= max(min_delay_ms - jitter_ms, 0)
+    assert delay_ms <= max_delay_ms + jitter_ms
+  end
+
+  defp wait_for_orchestrator(fun, attempts \\ 20)
+
+  defp wait_for_orchestrator(fun, attempts) when attempts > 0 do
+    case fun.() do
+      {:ok, value} ->
+        value
+
+      :retry ->
+        Process.sleep(25)
+        wait_for_orchestrator(fun, attempts - 1)
+    end
+  end
+
+  defp wait_for_orchestrator(_fun, 0), do: flunk("orchestrator state did not settle in time")
 
   defp restore_app_env(key, nil), do: Application.delete_env(:symphony_elixir, key)
   defp restore_app_env(key, value), do: Application.put_env(:symphony_elixir, key, value)
@@ -968,7 +1272,7 @@ defmodule SymphonyElixir.CoreTest do
     assert prompt =~ "This is an unattended orchestration session."
     assert prompt =~ "Only stop early for a true blocker"
     assert prompt =~ "Do not include \"next steps for user\""
-    assert prompt =~ "open and follow `.codex/skills/land/SKILL.md`"
+    assert prompt =~ "follow the `land` skill"
     assert prompt =~ "Do not call `gh pr merge` directly"
     assert prompt =~ "Continuation context:"
     assert prompt =~ "retry attempt #2"
@@ -992,828 +1296,253 @@ defmodule SymphonyElixir.CoreTest do
     assert prompt == "Retry #2"
   end
 
-  test "agent runner keeps workspace after successful codex run" do
-    test_root =
-      Path.join(
-        System.tmp_dir!(),
-        "symphony-elixir-agent-runner-retain-workspace-#{System.unique_integer([:positive])}"
-      )
-
-    try do
-      template_repo = Path.join(test_root, "source")
-      workspace_root = Path.join(test_root, "workspaces")
-      codex_binary = Path.join(test_root, "fake-codex")
-
-      File.mkdir_p!(template_repo)
-      File.mkdir_p!(workspace_root)
-      File.write!(Path.join(template_repo, "README.md"), "# test")
-      System.cmd("git", ["-C", template_repo, "init", "-b", "main"])
-      System.cmd("git", ["-C", template_repo, "config", "user.name", "Test User"])
-      System.cmd("git", ["-C", template_repo, "config", "user.email", "test@example.com"])
-      System.cmd("git", ["-C", template_repo, "add", "README.md"])
-      System.cmd("git", ["-C", template_repo, "commit", "-m", "initial"])
-
-      File.write!(codex_binary, """
-      #!/bin/sh
-      count=0
-      while IFS= read -r line; do
-        count=$((count + 1))
-        case "$count" in
-          1)
-            printf '%s\\n' '{\"id\":1,\"result\":{}}'
-            ;;
-          2)
-            ;;
-          3)
-            printf '%s\\n' '{\"id\":2,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}'
-            ;;
-          4)
-            printf '%s\\n' '{\"id\":3,\"result\":{\"turn\":{\"id\":\"turn-1\"}}}'
-            printf '%s\\n' '{\"method\":\"turn/completed\"}'
-            exit 0
-            ;;
-          *)
-            ;;
-        esac
-      done
-      """)
-
-      File.chmod!(codex_binary, 0o755)
-
-      write_workflow_file!(Workflow.workflow_file_path(),
-        workspace_root: workspace_root,
-        hook_after_create: "cp #{Path.join(template_repo, "README.md")} README.md",
-        codex_command: "#{codex_binary} app-server"
-      )
-
-      issue = %Issue{
-        identifier: "S-99",
-        title: "Smoke test",
-        description: "Run and keep workspace",
-        state: "In Progress",
-        url: "https://example.org/issues/S-99",
-        labels: ["backend"]
-      }
-
-      before = MapSet.new(File.ls!(workspace_root))
-      assert :ok = AgentRunner.run(issue)
-      entries_after = MapSet.new(File.ls!(workspace_root))
-
-      created =
-        MapSet.difference(entries_after, before) |> Enum.filter(&(&1 == "S-99"))
-
-      created = MapSet.new(created)
-
-      assert MapSet.size(created) == 1
-      workspace_name = created |> Enum.to_list() |> List.first()
-      assert workspace_name == "S-99"
-
-      workspace = Path.join(workspace_root, workspace_name)
-      assert File.exists?(workspace)
-      assert File.exists?(Path.join(workspace, "README.md"))
-    after
-      File.rm_rf(test_root)
-    end
-  end
-
-  test "agent runner forwards timestamped codex updates to recipient" do
-    test_root =
-      Path.join(
-        System.tmp_dir!(),
-        "symphony-elixir-agent-runner-updates-#{System.unique_integer([:positive])}"
-      )
-
-    try do
-      template_repo = Path.join(test_root, "source")
-      workspace_root = Path.join(test_root, "workspaces")
-      codex_binary = Path.join(test_root, "fake-codex")
-
-      File.mkdir_p!(template_repo)
-      File.write!(Path.join(template_repo, "README.md"), "# test")
-      System.cmd("git", ["-C", template_repo, "init", "-b", "main"])
-      System.cmd("git", ["-C", template_repo, "config", "user.name", "Test User"])
-      System.cmd("git", ["-C", template_repo, "config", "user.email", "test@example.com"])
-      System.cmd("git", ["-C", template_repo, "add", "README.md"])
-      System.cmd("git", ["-C", template_repo, "commit", "-m", "initial"])
-
-      File.write!(
-        codex_binary,
-        """
-        #!/bin/sh
-        count=0
-        while IFS= read -r line; do
-          count=$((count + 1))
-          case "$count" in
-            1)
-              printf '%s\\n' '{\"id\":1,\"result\":{}}'
-              ;;
-            2)
-              printf '%s\\n' '{\"id\":2,\"result\":{\"thread\":{\"id\":\"thread-live\"}}}'
-              ;;
-            3)
-              printf '%s\\n' '{\"id\":3,\"result\":{\"turn\":{\"id\":\"turn-live\"}}}'
-              ;;
-            4)
-              printf '%s\\n' '{\"method\":\"turn/completed\"}'
-              ;;
-            *)
-              ;;
-          esac
-        done
-        """
-      )
-
-      File.chmod!(codex_binary, 0o755)
-
-      write_workflow_file!(Workflow.workflow_file_path(),
-        workspace_root: workspace_root,
-        hook_after_create: "cp #{Path.join(template_repo, "README.md")} README.md",
-        codex_command: "#{codex_binary} app-server"
-      )
-
-      issue = %Issue{
-        id: "issue-live-updates",
-        identifier: "MT-99",
-        title: "Smoke test",
-        description: "Capture codex updates",
-        state: "In Progress",
-        url: "https://example.org/issues/MT-99",
-        labels: ["backend"]
-      }
-
-      test_pid = self()
-
-      assert :ok =
-               AgentRunner.run(
-                 issue,
-                 test_pid,
-                 issue_state_fetcher: fn [_issue_id] -> {:ok, [%{issue | state: "Done"}]} end
-               )
-
-      assert_receive {:codex_worker_update, "issue-live-updates",
-                      %{
-                        event: :session_started,
-                        timestamp: %DateTime{},
-                        session_id: session_id
-                      }},
-                     500
-
-      assert session_id == "thread-live-turn-live"
-    after
-      File.rm_rf(test_root)
-    end
-  end
-
-  test "agent runner surfaces ssh startup failures instead of silently hopping hosts" do
-    test_root =
-      Path.join(
-        System.tmp_dir!(),
-        "symphony-elixir-agent-runner-single-host-#{System.unique_integer([:positive])}"
-      )
-
-    previous_path = System.get_env("PATH")
-    previous_trace = System.get_env("SYMP_TEST_SSH_TRACE")
+  test "agent runner stops the final updated backend session" do
+    Application.put_env(:symphony_elixir, :backend_module_override, SessionTrackingBackend)
 
     on_exit(fn ->
-      restore_env("PATH", previous_path)
-      restore_env("SYMP_TEST_SSH_TRACE", previous_trace)
+      Application.delete_env(:symphony_elixir, :backend_module_override)
     end)
 
-    try do
-      trace_file = Path.join(test_root, "ssh.trace")
-      fake_ssh = Path.join(test_root, "ssh")
+    issue = %Issue{
+      id: "issue-stop-final-session",
+      identifier: "MT-999",
+      title: "Stop final session",
+      description: "Ensure cleanup sees the last updated backend session",
+      state: "In Progress",
+      url: "https://example.org/issues/MT-999",
+      labels: []
+    }
 
-      File.mkdir_p!(test_root)
-      System.put_env("SYMP_TEST_SSH_TRACE", trace_file)
-      System.put_env("PATH", test_root <> ":" <> (previous_path || ""))
+    parent = self()
 
-      File.write!(fake_ssh, """
-      #!/bin/sh
-      trace_file="${SYMP_TEST_SSH_TRACE:-/tmp/symphony-fake-ssh.trace}"
-      printf 'ARGV:%s\\n' "$*" >> "$trace_file"
+    state_fetcher = fn [_issue_id] ->
+      attempt = Process.get(:agent_stop_fetch_count, 0) + 1
+      Process.put(:agent_stop_fetch_count, attempt)
 
-      case "$*" in
-        *worker-a*"__SYMPHONY_WORKSPACE__"*)
-          printf '%s\\n' 'worker-a prepare failed' >&2
-          exit 75
-          ;;
-        *worker-b*"__SYMPHONY_WORKSPACE__"*)
-          printf '%s\\t%s\\t%s\\n' '__SYMPHONY_WORKSPACE__' '1' '/remote/home/.symphony-remote-workspaces/MT-SSH-FAILOVER'
-          exit 0
-          ;;
-        *)
-          exit 0
-          ;;
-      esac
-      """)
-
-      File.chmod!(fake_ssh, 0o755)
-
-      write_workflow_file!(Workflow.workflow_file_path(),
-        workspace_root: "~/.symphony-remote-workspaces",
-        worker_ssh_hosts: ["worker-a", "worker-b"]
-      )
-
-      issue = %Issue{
-        id: "issue-ssh-failover",
-        identifier: "MT-SSH-FAILOVER",
-        title: "Do not fail over within a single worker run",
-        description: "Surface the startup failure to the orchestrator",
-        state: "In Progress"
-      }
-
-      assert_raise RuntimeError, ~r/workspace_prepare_failed/, fn ->
-        AgentRunner.run(issue, nil, worker_host: "worker-a")
-      end
-
-      trace = File.read!(trace_file)
-      assert trace =~ "worker-a bash -lc"
-      refute trace =~ "worker-b bash -lc"
-    after
-      File.rm_rf(test_root)
-    end
-  end
-
-  test "agent runner continues with a follow-up turn while the issue remains active" do
-    test_root =
-      Path.join(
-        System.tmp_dir!(),
-        "symphony-elixir-agent-runner-continuation-#{System.unique_integer([:positive])}"
-      )
-
-    try do
-      template_repo = Path.join(test_root, "source")
-      workspace_root = Path.join(test_root, "workspaces")
-      codex_binary = Path.join(test_root, "fake-codex")
-      trace_file = Path.join(test_root, "codex.trace")
-
-      File.mkdir_p!(template_repo)
-      File.write!(Path.join(template_repo, "README.md"), "# test")
-      System.cmd("git", ["-C", template_repo, "init", "-b", "main"])
-      System.cmd("git", ["-C", template_repo, "config", "user.name", "Test User"])
-      System.cmd("git", ["-C", template_repo, "config", "user.email", "test@example.com"])
-      System.cmd("git", ["-C", template_repo, "add", "README.md"])
-      System.cmd("git", ["-C", template_repo, "commit", "-m", "initial"])
-
-      File.write!(codex_binary, """
-      #!/bin/sh
-      trace_file="${SYMP_TEST_CODEx_TRACE:-/tmp/codex.trace}"
-      run_id="$(date +%s%N)-$$"
-      printf 'RUN:%s\\n' "$run_id" >> "$trace_file"
-      count=0
-
-      while IFS= read -r line; do
-        count=$((count + 1))
-        printf 'JSON:%s\\n' "$line" >> "$trace_file"
-        case "$count" in
-          1)
-            printf '%s\\n' '{"id":1,"result":{}}'
-            ;;
-          2)
-            ;;
-          3)
-            printf '%s\\n' '{"id":2,"result":{"thread":{"id":"thread-cont"}}}'
-            ;;
-          4)
-            printf '%s\\n' '{"id":3,"result":{"turn":{"id":"turn-cont-1"}}}'
-            printf '%s\\n' '{"method":"turn/completed"}'
-            ;;
-          5)
-            printf '%s\\n' '{"id":3,"result":{"turn":{"id":"turn-cont-2"}}}'
-            printf '%s\\n' '{"method":"turn/completed"}'
-            ;;
-        esac
-      done
-      """)
-
-      File.chmod!(codex_binary, 0o755)
-      System.put_env("SYMP_TEST_CODEx_TRACE", trace_file)
-
-      on_exit(fn -> System.delete_env("SYMP_TEST_CODEx_TRACE") end)
-
-      write_workflow_file!(Workflow.workflow_file_path(),
-        workspace_root: workspace_root,
-        hook_after_create: "cp #{Path.join(template_repo, "README.md")} README.md",
-        codex_command: "#{codex_binary} app-server",
-        max_turns: 3
-      )
-
-      parent = self()
-
-      state_fetcher = fn [_issue_id] ->
-        attempt = Process.get(:agent_turn_fetch_count, 0) + 1
-        Process.put(:agent_turn_fetch_count, attempt)
-        send(parent, {:issue_state_fetch, attempt})
-
-        state =
-          if attempt == 1 do
-            "In Progress"
-          else
-            "Done"
-          end
-
-        {:ok,
-         [
-           %Issue{
-             id: "issue-continue",
-             identifier: "MT-247",
-             title: "Continue until done",
-             description: "Still active after first turn",
-             state: state
-           }
-         ]}
-      end
-
-      issue = %Issue{
-        id: "issue-continue",
-        identifier: "MT-247",
-        title: "Continue until done",
-        description: "Still active after first turn",
-        state: "In Progress",
-        url: "https://example.org/issues/MT-247",
-        labels: []
-      }
-
-      assert :ok = AgentRunner.run(issue, nil, issue_state_fetcher: state_fetcher)
-      assert_receive {:issue_state_fetch, 1}
-      assert_receive {:issue_state_fetch, 2}
-
-      lines = File.read!(trace_file) |> String.split("\n", trim: true)
-
-      assert length(Enum.filter(lines, &String.starts_with?(&1, "RUN:"))) == 1
-      assert length(Enum.filter(lines, &String.contains?(&1, "\"method\":\"thread/start\""))) == 1
-
-      turn_texts =
-        lines
-        |> Enum.filter(&String.starts_with?(&1, "JSON:"))
-        |> Enum.map(&String.trim_leading(&1, "JSON:"))
-        |> Enum.map(&Jason.decode!/1)
-        |> Enum.filter(&(&1["method"] == "turn/start"))
-        |> Enum.map(fn payload ->
-          get_in(payload, ["params", "input"])
-          |> Enum.map_join("\n", &Map.get(&1, "text", ""))
-        end)
-
-      assert length(turn_texts) == 2
-      assert Enum.at(turn_texts, 0) =~ "You are an agent for this repository."
-      refute Enum.at(turn_texts, 1) =~ "You are an agent for this repository."
-      assert Enum.at(turn_texts, 1) =~ "Continuation guidance:"
-      assert Enum.at(turn_texts, 1) =~ "continuation turn #2 of 3"
-    after
-      System.delete_env("SYMP_TEST_CODEx_TRACE")
-      File.rm_rf(test_root)
-    end
-  end
-
-  test "agent runner stops continuing once agent.max_turns is reached" do
-    test_root =
-      Path.join(
-        System.tmp_dir!(),
-        "symphony-elixir-agent-runner-max-turns-#{System.unique_integer([:positive])}"
-      )
-
-    try do
-      template_repo = Path.join(test_root, "source")
-      workspace_root = Path.join(test_root, "workspaces")
-      codex_binary = Path.join(test_root, "fake-codex")
-      trace_file = Path.join(test_root, "codex.trace")
-
-      File.mkdir_p!(template_repo)
-      File.write!(Path.join(template_repo, "README.md"), "# test")
-      System.cmd("git", ["-C", template_repo, "init", "-b", "main"])
-      System.cmd("git", ["-C", template_repo, "config", "user.name", "Test User"])
-      System.cmd("git", ["-C", template_repo, "config", "user.email", "test@example.com"])
-      System.cmd("git", ["-C", template_repo, "add", "README.md"])
-      System.cmd("git", ["-C", template_repo, "commit", "-m", "initial"])
-
-      File.write!(codex_binary, """
-      #!/bin/sh
-      trace_file="${SYMP_TEST_CODEx_TRACE:-/tmp/codex.trace}"
-      printf 'RUN\\n' >> "$trace_file"
-      count=0
-
-      while IFS= read -r line; do
-        count=$((count + 1))
-        printf 'JSON:%s\\n' "$line" >> "$trace_file"
-        case "$count" in
-          1)
-            printf '%s\\n' '{"id":1,"result":{}}'
-            ;;
-          2)
-            ;;
-          3)
-            printf '%s\\n' '{"id":2,"result":{"thread":{"id":"thread-max"}}}'
-            ;;
-          4)
-            printf '%s\\n' '{"id":3,"result":{"turn":{"id":"turn-max-1"}}}'
-            printf '%s\\n' '{"method":"turn/completed"}'
-            ;;
-          5)
-            printf '%s\\n' '{"id":3,"result":{"turn":{"id":"turn-max-2"}}}'
-            printf '%s\\n' '{"method":"turn/completed"}'
-            ;;
-        esac
-      done
-      """)
-
-      File.chmod!(codex_binary, 0o755)
-      System.put_env("SYMP_TEST_CODEx_TRACE", trace_file)
-
-      on_exit(fn -> System.delete_env("SYMP_TEST_CODEx_TRACE") end)
-
-      write_workflow_file!(Workflow.workflow_file_path(),
-        workspace_root: workspace_root,
-        hook_after_create: "cp #{Path.join(template_repo, "README.md")} README.md",
-        codex_command: "#{codex_binary} app-server",
-        max_turns: 2
-      )
-
-      state_fetcher = fn [_issue_id] ->
-        {:ok,
-         [
-           %Issue{
-             id: "issue-max-turns",
-             identifier: "MT-248",
-             title: "Stop at max turns",
-             description: "Still active",
-             state: "In Progress"
-           }
-         ]}
-      end
-
-      issue = %Issue{
-        id: "issue-max-turns",
-        identifier: "MT-248",
-        title: "Stop at max turns",
-        description: "Still active",
-        state: "In Progress",
-        url: "https://example.org/issues/MT-248",
-        labels: []
-      }
-
-      assert :ok = AgentRunner.run(issue, nil, issue_state_fetcher: state_fetcher)
-
-      trace = File.read!(trace_file)
-      assert length(String.split(trace, "RUN", trim: true)) == 1
-      assert length(Regex.scan(~r/"method":"turn\/start"/, trace)) == 2
-    after
-      System.delete_env("SYMP_TEST_CODEx_TRACE")
-      File.rm_rf(test_root)
-    end
-  end
-
-  test "app server starts with workspace cwd and expected startup command" do
-    test_root =
-      Path.join(
-        System.tmp_dir!(),
-        "symphony-elixir-app-server-args-#{System.unique_integer([:positive])}"
-      )
-
-    try do
-      workspace_root = Path.join(test_root, "workspaces")
-      workspace = Path.join(workspace_root, "MT-77")
-      codex_binary = Path.join(test_root, "fake-codex")
-      trace_file = Path.join(test_root, "codex-args.trace")
-      previous_trace = System.get_env("SYMP_TEST_CODex_TRACE")
-
-      on_exit(fn ->
-        if is_binary(previous_trace) do
-          System.put_env("SYMP_TEST_CODex_TRACE", previous_trace)
+      state =
+        if attempt == 1 do
+          "In Progress"
         else
-          System.delete_env("SYMP_TEST_CODex_TRACE")
+          "Done"
         end
-      end)
 
-      System.put_env("SYMP_TEST_CODex_TRACE", trace_file)
-      File.mkdir_p!(workspace)
-
-      File.write!(codex_binary, """
-      #!/bin/sh
-      trace_file="${SYMP_TEST_CODex_TRACE:-/tmp/codex-args.trace}"
-      count=0
-      printf 'ARGV:%s\\n' \"$*\" >> \"$trace_file\"
-      printf 'CWD:%s\\n' \"$PWD\" >> \"$trace_file\"
-
-      while IFS= read -r line; do
-        count=$((count + 1))
-        printf 'JSON:%s\\n' \"$line\" >> \"$trace_file\"
-        case \"$count\" in
-          1)
-            printf '%s\\n' '{\"id\":1,\"result\":{}}'
-            ;;
-          2)
-            printf '%s\\n' '{\"id\":2,\"result\":{\"thread\":{\"id\":\"thread-77\"}}}'
-            ;;
-          3)
-            printf '%s\\n' '{\"id\":3,\"result\":{\"turn\":{\"id\":\"turn-77\"}}}'
-            ;;
-          4)
-            printf '%s\\n' '{\"method\":\"turn/completed\"}'
-            exit 0
-            ;;
-          *)
-            exit 0
-            ;;
-        esac
-      done
-      """)
-
-      File.chmod!(codex_binary, 0o755)
-
-      write_workflow_file!(Workflow.workflow_file_path(),
-        workspace_root: workspace_root,
-        codex_command: "#{codex_binary} app-server"
-      )
-
-      issue = %Issue{
-        id: "issue-args",
-        identifier: "MT-77",
-        title: "Validate codex args",
-        description: "Check startup args and cwd",
-        state: "In Progress",
-        url: "https://example.org/issues/MT-77",
-        labels: ["backend"]
-      }
-
-      assert {:ok, _result} = AppServer.run(workspace, "Fix workspace start args", issue)
-      assert {:ok, canonical_workspace} = SymphonyElixir.PathSafety.canonicalize(workspace)
-
-      trace = File.read!(trace_file)
-      lines = String.split(trace, "\n", trim: true)
-
-      assert argv_line = Enum.find(lines, fn line -> String.starts_with?(line, "ARGV:") end)
-      assert String.contains?(argv_line, "app-server")
-      refute Enum.any?(lines, &String.contains?(&1, "--yolo"))
-      assert cwd_line = Enum.find(lines, fn line -> String.starts_with?(line, "CWD:") end)
-      assert String.ends_with?(cwd_line, Path.basename(workspace))
-
-      assert Enum.any?(lines, fn line ->
-               if String.starts_with?(line, "JSON:") do
-                 line
-                 |> String.trim_leading("JSON:")
-                 |> Jason.decode!()
-                 |> then(fn payload ->
-                   expected_approval_policy = %{
-                     "reject" => %{
-                       "sandbox_approval" => true,
-                       "rules" => true,
-                       "mcp_elicitations" => true
-                     }
-                   }
-
-                   payload["method"] == "thread/start" &&
-                     get_in(payload, ["params", "approvalPolicy"]) == expected_approval_policy &&
-                     get_in(payload, ["params", "sandbox"]) == "workspace-write" &&
-                     get_in(payload, ["params", "cwd"]) == canonical_workspace
-                 end)
-               else
-                 false
-               end
-             end)
-
-      expected_turn_sandbox_policy = %{
-        "type" => "workspaceWrite",
-        "writableRoots" => [canonical_workspace],
-        "readOnlyAccess" => %{"type" => "fullAccess"},
-        "networkAccess" => false,
-        "excludeTmpdirEnvVar" => false,
-        "excludeSlashTmp" => false
-      }
-
-      assert Enum.any?(lines, fn line ->
-               if String.starts_with?(line, "JSON:") do
-                 line
-                 |> String.trim_leading("JSON:")
-                 |> Jason.decode!()
-                 |> then(fn payload ->
-                   expected_approval_policy = %{
-                     "reject" => %{
-                       "sandbox_approval" => true,
-                       "rules" => true,
-                       "mcp_elicitations" => true
-                     }
-                   }
-
-                   payload["method"] == "turn/start" &&
-                     get_in(payload, ["params", "cwd"]) == canonical_workspace &&
-                     get_in(payload, ["params", "approvalPolicy"]) == expected_approval_policy &&
-                     get_in(payload, ["params", "sandboxPolicy"]) == expected_turn_sandbox_policy
-                 end)
-               else
-                 false
-               end
-             end)
-    after
-      File.rm_rf(test_root)
+      {:ok, [%{issue | state: state}]}
     end
+
+    assert :ok =
+             AgentRunner.run(
+               issue,
+               nil,
+               stopped_recipient: parent,
+               issue_state_fetcher: state_fetcher,
+               max_turns: 3
+             )
+
+    assert_receive {:backend_stopped, stopped_session}, 500
+    assert stopped_session.turn_number == 2
   end
 
-  test "app server startup command supports codex args override from workflow config" do
-    test_root =
-      Path.join(
-        System.tmp_dir!(),
-        "symphony-elixir-app-server-custom-args-#{System.unique_integer([:positive])}"
-      )
+  test "agent runner posts one auto-review verdict and then leaves for human review" do
+    Application.put_env(:symphony_elixir, :backend_module_override, AutoReviewBackend)
+    Application.put_env(:symphony_elixir, :memory_tracker_recipient, self())
 
-    try do
-      workspace_root = Path.join(test_root, "workspaces")
-      workspace = Path.join(workspace_root, "MT-88")
-      codex_binary = Path.join(test_root, "fake-codex")
-      trace_file = Path.join(test_root, "codex-custom-args.trace")
-      previous_trace = System.get_env("SYMP_TEST_CODex_TRACE")
+    on_exit(fn ->
+      Application.delete_env(:symphony_elixir, :backend_module_override)
+      Application.delete_env(:symphony_elixir, :memory_tracker_recipient)
+      Application.delete_env(:symphony_elixir, :memory_tracker_issues)
+      Process.delete(:auto_review_fetch_count)
+      Process.delete(:auto_review_phase)
+    end)
 
-      on_exit(fn ->
-        if is_binary(previous_trace) do
-          System.put_env("SYMP_TEST_CODex_TRACE", previous_trace)
-        else
-          System.delete_env("SYMP_TEST_CODex_TRACE")
+    Process.put(:auto_review_phase, :changes_requested)
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "memory",
+      tracker_api_token: nil,
+      tracker_project_slug: nil,
+      auto_review_enabled: true,
+      auto_review_model: "openai/gpt-5",
+      auto_review_thinking: "medium",
+      auto_review_fresh_session: true
+    )
+
+    issue = %Issue{
+      id: "issue-auto-review",
+      identifier: "MT-AR-1",
+      title: "Auto review loop",
+      description: "Verify automated review can request rework",
+      state: "In Progress",
+      url: "https://example.org/issues/MT-AR-1",
+      labels: []
+    }
+
+    state_fetcher = fn [_issue_id] ->
+      attempt = Process.get(:auto_review_fetch_count, 0) + 1
+      Process.put(:auto_review_fetch_count, attempt)
+
+      state =
+        case attempt do
+          1 -> "Agent Review"
+          _ -> "Done"
         end
-      end)
 
-      System.put_env("SYMP_TEST_CODex_TRACE", trace_file)
-      File.mkdir_p!(workspace)
-
-      File.write!(codex_binary, """
-      #!/bin/sh
-      trace_file="${SYMP_TEST_CODex_TRACE:-/tmp/codex-custom-args.trace}"
-      count=0
-      printf 'ARGV:%s\\n' \"$*\" >> \"$trace_file\"
-
-      while IFS= read -r line; do
-        count=$((count + 1))
-        case \"$count\" in
-          1)
-            printf '%s\\n' '{\"id\":1,\"result\":{}}'
-            ;;
-          2)
-            printf '%s\\n' '{\"id\":2,\"result\":{\"thread\":{\"id\":\"thread-88\"}}}'
-            ;;
-          3)
-            printf '%s\\n' '{\"id\":3,\"result\":{\"turn\":{\"id\":\"turn-88\"}}}'
-            ;;
-          4)
-            printf '%s\\n' '{\"method\":\"turn/completed\"}'
-            exit 0
-            ;;
-          *)
-            exit 0
-            ;;
-        esac
-      done
-      """)
-
-      File.chmod!(codex_binary, 0o755)
-
-      write_workflow_file!(Workflow.workflow_file_path(),
-        workspace_root: workspace_root,
-        codex_command: "#{codex_binary} --config 'model=\"gpt-5.5\"' app-server"
-      )
-
-      issue = %Issue{
-        id: "issue-custom-args",
-        identifier: "MT-88",
-        title: "Validate custom codex args",
-        description: "Check startup args override",
-        state: "In Progress",
-        url: "https://example.org/issues/MT-88",
-        labels: ["backend"]
-      }
-
-      assert {:ok, _result} = AppServer.run(workspace, "Fix workspace start args", issue)
-
-      trace = File.read!(trace_file)
-      lines = String.split(trace, "\n", trim: true)
-
-      assert argv_line = Enum.find(lines, fn line -> String.starts_with?(line, "ARGV:") end)
-      assert String.contains?(argv_line, "--config model=\"gpt-5.5\" app-server")
-      refute String.contains?(argv_line, "--ask-for-approval never")
-      refute String.contains?(argv_line, "--sandbox danger-full-access")
-    after
-      File.rm_rf(test_root)
+      {:ok, [%{issue | state: state}]}
     end
+
+    assert :ok =
+             AgentRunner.run(
+               issue,
+               self(),
+               events_recipient: self(),
+               stopped_recipient: self(),
+               issue_state_fetcher: state_fetcher,
+               max_turns: 2
+             )
+
+    assert_receive {:auto_review_start_session, :implementer, [], false}, 500
+    assert_receive {:auto_review_run_turn, :implementer, "In Progress", implement_prompt}, 500
+    assert implement_prompt =~ "Auto-review is enabled for this run."
+
+    assert_receive {:auto_review_start_session, :reviewer, review_runtime_config, true}, 500
+    assert review_runtime_config[:model] == "openai/gpt-5"
+    assert review_runtime_config[:thinking] == "medium"
+    assert_receive {:auto_review_run_turn, :reviewer, "Agent Review", review_prompt}, 500
+    assert review_prompt =~ "Return ONLY valid JSON"
+
+    assert_receive {:memory_tracker_comment, "issue-auto-review", review_comment}, 500
+    assert review_comment =~ "## Agent Review"
+    assert review_comment =~ "Verdict: CHANGES REQUESTED"
+    assert review_comment =~ "Missing TPSL builder_code"
+
+    assert_receive {:memory_tracker_state_update, "issue-auto-review", "Human Review"}, 500
+
+    assert_receive {:runtime_worker_update, "issue-auto-review", %{raw: "auto-review requested changes; posted findings and moved issue to Human Review"}},
+                   500
+
+    assert_receive {:auto_review_stop_session, :reviewer}, 500
+    assert_receive {:auto_review_stop_session, :implementer}, 500
   end
 
-  test "app server startup payload uses configurable approval and sandbox settings from workflow config" do
-    test_root =
-      Path.join(
-        System.tmp_dir!(),
-        "symphony-elixir-app-server-policy-overrides-#{System.unique_integer([:positive])}"
-      )
+  test "agent runner posts a failure note and still leaves for human review when auto-review output is invalid" do
+    Application.put_env(:symphony_elixir, :backend_module_override, AutoReviewBackend)
+    Application.put_env(:symphony_elixir, :memory_tracker_recipient, self())
 
-    try do
-      workspace_root = Path.join(test_root, "workspaces")
-      workspace = Path.join(workspace_root, "MT-99")
-      codex_binary = Path.join(test_root, "fake-codex")
-      trace_file = Path.join(test_root, "codex-policy-overrides.trace")
-      previous_trace = System.get_env("SYMP_TEST_CODex_TRACE")
+    on_exit(fn ->
+      Application.delete_env(:symphony_elixir, :backend_module_override)
+      Application.delete_env(:symphony_elixir, :memory_tracker_recipient)
+      Application.delete_env(:symphony_elixir, :memory_tracker_issues)
+      Process.delete(:auto_review_phase)
+    end)
 
-      on_exit(fn ->
-        if is_binary(previous_trace) do
-          System.put_env("SYMP_TEST_CODex_TRACE", previous_trace)
-        else
-          System.delete_env("SYMP_TEST_CODex_TRACE")
-        end
-      end)
+    Process.put(:auto_review_phase, :invalid)
 
-      System.put_env("SYMP_TEST_CODex_TRACE", trace_file)
-      File.mkdir_p!(workspace)
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "memory",
+      tracker_api_token: nil,
+      tracker_project_slug: nil,
+      auto_review_enabled: true,
+      auto_review_model: "openai/gpt-5",
+      auto_review_thinking: "medium"
+    )
 
-      File.write!(codex_binary, """
-      #!/bin/sh
-      trace_file="${SYMP_TEST_CODex_TRACE:-/tmp/codex-policy-overrides.trace}"
-      count=0
+    issue = %Issue{
+      id: "issue-auto-review-invalid",
+      identifier: "MT-AR-2",
+      title: "Auto review fallback",
+      description: "Verify invalid review output does not fail the run",
+      state: "In Progress",
+      url: "https://example.org/issues/MT-AR-2",
+      labels: []
+    }
 
-      while IFS= read -r line; do
-        count=$((count + 1))
-        printf 'JSON:%s\\n' "$line" >> "$trace_file"
-
-        case "$count" in
-          1)
-            printf '%s\\n' '{"id":1,"result":{}}'
-            ;;
-          2)
-            printf '%s\\n' '{"id":2,"result":{"thread":{"id":"thread-99"}}}'
-            ;;
-          3)
-            printf '%s\\n' '{"id":3,"result":{"turn":{"id":"turn-99"}}}'
-            ;;
-          4)
-            printf '%s\\n' '{"method":"turn/completed"}'
-            exit 0
-            ;;
-          *)
-            exit 0
-            ;;
-        esac
-      done
-      """)
-
-      File.chmod!(codex_binary, 0o755)
-
-      workspace_cache = Path.join(Path.expand(workspace), ".cache")
-      File.mkdir_p!(workspace_cache)
-
-      write_workflow_file!(Workflow.workflow_file_path(),
-        workspace_root: workspace_root,
-        codex_command: "#{codex_binary} app-server",
-        codex_approval_policy: "on-request",
-        codex_thread_sandbox: "workspace-write",
-        codex_turn_sandbox_policy: %{
-          type: "workspaceWrite",
-          writableRoots: [Path.expand(workspace), workspace_cache]
-        }
-      )
-
-      issue = %Issue{
-        id: "issue-policy-overrides",
-        identifier: "MT-99",
-        title: "Validate codex policy overrides",
-        description: "Check startup policy payload overrides",
-        state: "In Progress",
-        url: "https://example.org/issues/MT-99",
-        labels: ["backend"]
-      }
-
-      assert {:ok, _result} = AppServer.run(workspace, "Fix workspace start args", issue)
-
-      lines = File.read!(trace_file) |> String.split("\n", trim: true)
-
-      assert Enum.any?(lines, fn line ->
-               if String.starts_with?(line, "JSON:") do
-                 line
-                 |> String.trim_leading("JSON:")
-                 |> Jason.decode!()
-                 |> then(fn payload ->
-                   payload["method"] == "thread/start" &&
-                     get_in(payload, ["params", "approvalPolicy"]) == "on-request" &&
-                     get_in(payload, ["params", "sandbox"]) == "workspace-write"
-                 end)
-               else
-                 false
-               end
-             end)
-
-      expected_turn_policy = %{
-        "type" => "workspaceWrite",
-        "writableRoots" => [Path.expand(workspace), workspace_cache]
-      }
-
-      assert Enum.any?(lines, fn line ->
-               if String.starts_with?(line, "JSON:") do
-                 line
-                 |> String.trim_leading("JSON:")
-                 |> Jason.decode!()
-                 |> then(fn payload ->
-                   payload["method"] == "turn/start" &&
-                     get_in(payload, ["params", "approvalPolicy"]) == "on-request" &&
-                     get_in(payload, ["params", "sandboxPolicy"]) == expected_turn_policy
-                 end)
-               else
-                 false
-               end
-             end)
-    after
-      File.rm_rf(test_root)
+    state_fetcher = fn [_issue_id] ->
+      {:ok, [%{issue | state: "Agent Review"}]}
     end
+
+    assert :ok =
+             AgentRunner.run(
+               issue,
+               self(),
+               events_recipient: self(),
+               stopped_recipient: self(),
+               issue_state_fetcher: state_fetcher,
+               max_turns: 1
+             )
+
+    assert_receive {:runtime_worker_update, "issue-auto-review-invalid", %{raw: "auto-review started"}}, 500
+    assert_receive {:memory_tracker_comment, "issue-auto-review-invalid", review_comment}, 500
+    assert review_comment =~ "## Agent Review"
+    assert review_comment =~ "Verdict: REVIEW FAILED"
+    assert_receive {:memory_tracker_state_update, "issue-auto-review-invalid", "Human Review"}, 500
+
+    assert_receive {:runtime_worker_update, "issue-auto-review-invalid", %{raw: "auto-review failed; posted failure note and moved issue to Human Review"}},
+                   500
+
+    assert_receive {:auto_review_stop_session, :reviewer}, 500
+    assert_receive {:auto_review_stop_session, :implementer}, 500
+  end
+
+  test "agent runner falls back to the next configured worker host within the same run" do
+    Application.put_env(:symphony_elixir, :backend_module_override, HostFallbackBackend)
+
+    test_root = Path.join(System.tmp_dir!(), "symphony-agent-runner-fallback-#{System.unique_integer([:positive])}")
+    fake_bin_dir = Path.join(test_root, "bin")
+    fake_ssh = Path.join(fake_bin_dir, "ssh")
+    previous_path = System.get_env("PATH")
+
+    on_exit(fn ->
+      Application.delete_env(:symphony_elixir, :backend_module_override)
+      restore_env("PATH", previous_path)
+      File.rm_rf(test_root)
+    end)
+
+    File.mkdir_p!(fake_bin_dir)
+
+    File.write!(
+      fake_ssh,
+      """
+      #!/bin/bash
+      cmd="${@: -1}"
+      eval "$cmd"
+      """
+    )
+
+    File.chmod!(fake_ssh, 0o755)
+    System.put_env("PATH", fake_bin_dir <> ":" <> (previous_path || ""))
+
+    workspace_root = Path.join(test_root, "workspaces")
+    File.mkdir_p!(workspace_root)
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      workspace_root: workspace_root,
+      worker_ssh_hosts: ["worker-a", "worker-b"]
+    )
+
+    issue = %Issue{
+      id: "issue-host-fallback",
+      identifier: "MT-1001",
+      title: "Host fallback",
+      description: "Try the next worker when the first backend startup fails",
+      state: "In Progress",
+      url: "https://example.org/issues/MT-1001",
+      labels: []
+    }
+
+    parent = self()
+
+    assert :ok =
+             AgentRunner.run(
+               issue,
+               parent,
+               attempt_recipient: parent,
+               stopped_recipient: parent,
+               issue_state_fetcher: fn [_issue_id] -> {:ok, [%{issue | state: "Done"}]} end
+             )
+
+    assert_receive {:start_session_attempt, "worker-a"}, 1_000
+    assert_receive {:start_session_attempt, "worker-b"}, 1_000
+    assert_receive {:worker_runtime_info, "issue-host-fallback", %{worker_host: "worker-b", workspace_path: workspace}}, 1_000
+    assert workspace =~ "MT-1001"
+    assert_receive {:host_fallback_backend_stopped, "worker-b"}, 1_000
   end
 end

@@ -245,6 +245,52 @@ defmodule SymphonyElixir.ExtensionsTest do
     assert {:error, :comment_create_failed} = Adapter.create_comment("issue-1", "odd")
 
     Process.put(
+      {FakeLinearClient, :graphql_result},
+      {:ok, %{"data" => %{"commentUpdate" => %{"success" => true}}}}
+    )
+
+    assert :ok = Adapter.update_comment("comment-1", "updated")
+    assert_receive {:graphql_called, update_comment_query, %{body: "updated", commentId: "comment-1"}}
+    assert update_comment_query =~ "commentUpdate"
+
+    Process.put(
+      {FakeLinearClient, :graphql_result},
+      {:ok, %{"data" => %{"commentUpdate" => %{"success" => false}}}}
+    )
+
+    assert {:error, :comment_update_failed} = Adapter.update_comment("comment-1", "broken")
+
+    Process.put(
+      {FakeLinearClient, :graphql_result},
+      {:ok,
+       %{
+         "data" => %{
+           "issue" => %{
+             "comments" => %{
+               "nodes" => [
+                 %{"id" => "comment-1", "body" => "## Agent Workpad\nactive", "resolvedAt" => nil},
+                 %{"id" => "comment-2", "body" => "## Agent Workpad\nresolved", "resolvedAt" => "2026-03-13T00:00:00Z"},
+                 %{"id" => "comment-3", "body" => "other", "resolvedAt" => nil}
+               ]
+             }
+           }
+         }
+       }}
+    )
+
+    assert {:ok, "comment-1"} = Adapter.find_workpad_comment_id("issue-1")
+
+    Process.put(
+      {FakeLinearClient, :graphql_result},
+      {:ok, %{"data" => %{"issue" => %{"comments" => %{"nodes" => [%{"id" => "comment-9", "body" => "other", "resolvedAt" => nil}]}}}}}
+    )
+
+    assert {:ok, nil} = Adapter.find_workpad_comment_id("issue-1")
+
+    Process.put({FakeLinearClient, :graphql_result}, {:error, :boom})
+    assert {:error, :boom} = Adapter.find_workpad_comment_id("issue-1")
+
+    Process.put(
       {FakeLinearClient, :graphql_results},
       [
         {:ok,
@@ -348,15 +394,25 @@ defmodule SymphonyElixir.ExtensionsTest do
                  "issue_id" => "issue-http",
                  "issue_identifier" => "MT-HTTP",
                  "state" => "In Progress",
-                 "worker_host" => nil,
-                 "workspace_path" => nil,
                  "session_id" => "thread-http",
                  "turn_count" => 7,
                  "last_event" => "notification",
                  "last_message" => "rendered",
                  "started_at" => state_payload["running"] |> List.first() |> Map.fetch!("started_at"),
                  "last_event_at" => nil,
-                 "tokens" => %{"input_tokens" => 4, "output_tokens" => 8, "total_tokens" => 12}
+                 "tokens" => %{"input_tokens" => 4, "output_tokens" => 8, "total_tokens" => 12},
+                 "runtime" => %{
+                   "model_id" => "claude-sonnet-4-5",
+                   "provider" => "anthropic",
+                   "context_window" => 200_000,
+                   "context_usage_tokens" => 640,
+                   "context_usage_percent" => 32.0,
+                   "thinking_level" => "high",
+                   "is_streaming" => false,
+                   "is_compacting" => false,
+                   "auto_compaction_enabled" => true,
+                   "pending_message_count" => 1
+                 }
                }
              ],
              "retrying" => [
@@ -365,12 +421,10 @@ defmodule SymphonyElixir.ExtensionsTest do
                  "issue_identifier" => "MT-RETRY",
                  "attempt" => 2,
                  "due_at" => state_payload["retrying"] |> List.first() |> Map.fetch!("due_at"),
-                 "error" => "boom",
-                 "worker_host" => nil,
-                 "workspace_path" => nil
+                 "error" => "boom"
                }
              ],
-             "codex_totals" => %{
+             "runtime_totals" => %{
                "input_tokens" => 4,
                "output_tokens" => 8,
                "total_tokens" => 12,
@@ -386,14 +440,9 @@ defmodule SymphonyElixir.ExtensionsTest do
              "issue_identifier" => "MT-HTTP",
              "issue_id" => "issue-http",
              "status" => "running",
-             "workspace" => %{
-               "path" => Path.join(Config.settings!().workspace.root, "MT-HTTP"),
-               "host" => nil
-             },
+             "workspace" => %{"path" => Path.join(Config.settings!().workspace.root, "MT-HTTP")},
              "attempts" => %{"restart_count" => 0, "current_retry_attempt" => 0},
              "running" => %{
-               "worker_host" => nil,
-               "workspace_path" => nil,
                "session_id" => "thread-http",
                "turn_count" => 7,
                "state" => "In Progress",
@@ -401,10 +450,22 @@ defmodule SymphonyElixir.ExtensionsTest do
                "last_event" => "notification",
                "last_message" => "rendered",
                "last_event_at" => nil,
-               "tokens" => %{"input_tokens" => 4, "output_tokens" => 8, "total_tokens" => 12}
+               "tokens" => %{"input_tokens" => 4, "output_tokens" => 8, "total_tokens" => 12},
+               "runtime" => %{
+                 "model_id" => "claude-sonnet-4-5",
+                 "provider" => "anthropic",
+                 "context_window" => 200_000,
+                 "context_usage_tokens" => 640,
+                 "context_usage_percent" => 32.0,
+                 "thinking_level" => "high",
+                 "is_streaming" => false,
+                 "is_compacting" => false,
+                 "auto_compaction_enabled" => true,
+                 "pending_message_count" => 1
+               }
              },
              "retry" => nil,
-             "logs" => %{"codex_session_logs" => []},
+             "logs" => %{"runtime_session_logs" => []},
              "recent_events" => [],
              "last_error" => nil,
              "tracked" => %{}
@@ -547,7 +608,7 @@ defmodule SymphonyElixir.ExtensionsTest do
     assert html =~ "Live"
     assert html =~ "Offline"
     assert html =~ "Copy ID"
-    assert html =~ "Codex update"
+    assert html =~ "Runtime update"
     refute html =~ "data-runtime-clock="
     refute html =~ "setInterval(refreshRuntimeClocks"
     refute html =~ "Refresh now"
@@ -563,24 +624,22 @@ defmodule SymphonyElixir.ExtensionsTest do
           state: "In Progress",
           session_id: "thread-http",
           turn_count: 8,
-          last_codex_event: :notification,
-          last_codex_message: %{
+          last_runtime_event: :notification,
+          last_runtime_message: %{
             event: :notification,
             message: %{
               payload: %{
-                "method" => "codex/event/agent_message_content_delta",
+                "method" => "item/agentMessage/delta",
                 "params" => %{
-                  "msg" => %{
-                    "content" => "structured update"
-                  }
+                  "delta" => "structured update"
                 }
               }
             }
           },
-          last_codex_timestamp: DateTime.utc_now(),
-          codex_input_tokens: 10,
-          codex_output_tokens: 12,
-          codex_total_tokens: 22,
+          last_runtime_timestamp: DateTime.utc_now(),
+          runtime_input_tokens: 10,
+          runtime_output_tokens: 12,
+          runtime_total_tokens: 22,
           started_at: DateTime.utc_now()
         }
       ])
@@ -592,7 +651,7 @@ defmodule SymphonyElixir.ExtensionsTest do
     StatusDashboard.notify_update()
 
     assert_eventually(fn ->
-      render(view) =~ "agent message content streaming: structured update"
+      render(view) =~ "agent message streaming: structured update"
     end)
   end
 
@@ -692,13 +751,23 @@ defmodule SymphonyElixir.ExtensionsTest do
           state: "In Progress",
           session_id: "thread-http",
           turn_count: 7,
-          codex_app_server_pid: nil,
-          last_codex_message: "rendered",
-          last_codex_timestamp: nil,
-          last_codex_event: :notification,
-          codex_input_tokens: 4,
-          codex_output_tokens: 8,
-          codex_total_tokens: 12,
+          runtime_pid: nil,
+          last_runtime_message: "rendered",
+          last_runtime_timestamp: nil,
+          last_runtime_event: :notification,
+          runtime_input_tokens: 4,
+          runtime_output_tokens: 8,
+          runtime_total_tokens: 12,
+          runtime_model_id: "claude-sonnet-4-5",
+          runtime_provider: "anthropic",
+          runtime_context_window: 200_000,
+          runtime_context_usage_tokens: 640,
+          runtime_context_usage_percent: 32.0,
+          runtime_thinking_level: "high",
+          runtime_is_streaming: false,
+          runtime_is_compacting: false,
+          runtime_auto_compaction_enabled: true,
+          runtime_pending_message_count: 1,
           started_at: DateTime.utc_now()
         }
       ],
@@ -711,7 +780,7 @@ defmodule SymphonyElixir.ExtensionsTest do
           error: "boom"
         }
       ],
-      codex_totals: %{input_tokens: 4, output_tokens: 8, total_tokens: 12, seconds_running: 42.5},
+      runtime_totals: %{input_tokens: 4, output_tokens: 8, total_tokens: 12, seconds_running: 42.5},
       rate_limits: %{"primary" => %{"remaining" => 11}}
     }
   end

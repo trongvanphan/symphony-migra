@@ -19,38 +19,28 @@ workspace:
   root: ~/code/symphony-workspaces
 hooks:
   after_create: |
-    git clone --depth 1 https://github.com/openai/symphony .
+    git clone --depth 1 "$SOURCE_REPO_URL" .
     if command -v mise >/dev/null 2>&1; then
-      cd elixir && mise trust && mise exec -- mix deps.get
+      mise trust && mise exec -- mix deps.get
     fi
   before_remove: |
-    cd elixir && mise exec -- mix workspace.before_remove
+    mise exec -- mix workspace.before_remove
 agent:
   max_concurrent_agents: 10
   max_turns: 20
-# Agent backend selection. Supported kinds: opencode (default), claude, copilot, codex.
-# See elixir/docs/USAGE.md for full configuration reference.
-agent_backend:
-  kind: opencode
-  approval_mode: auto-approve
-  opencode:
-    # model: "anthropic/claude-sonnet-4-20250514"
-    # model: "google/gemini-2.5-pro"
-    # model: "openai/gpt-4o"
-# To use Claude Code instead:
-# agent_backend:
-#   kind: claude
-#   approval_mode: auto-approve
-#   claude:
-#     model: "claude-sonnet-4-20250514"
-# To use GitHub Copilot instead:
-# agent_backend:
-#   kind: copilot
-#   approval_mode: auto-approve
-# To use legacy Codex:
-# codex:
-#   command: codex app-server
-#   approval_policy: never
+agent_runtime:
+  backend: pi
+pi:
+  command: pi
+  model: anthropic/claude-sonnet-4-5
+  thinking: high
+# Optional internal review pass before final human handoff:
+# auto_review:
+#   enabled: true
+#   model: openai/gpt-5
+#   thinking: medium
+#   fresh_session: true
+#   # Requires an `Agent Review` state in the Linear team workflow.
 ---
 
 You are working on a Linear ticket `{{ issue.identifier }}`
@@ -90,6 +80,91 @@ Work only in the provided repository copy. Do not touch any other path.
 
 The agent should be able to talk to Linear, either via a configured Linear MCP server or injected `linear_graphql` tool. If none are present, stop and ask the user to configure Linear.
 
+## Linear GraphQL API reference
+
+Use these exact patterns when writing raw GraphQL via `linear_graphql`. The `id` for mutations is always a **top-level argument**, never inside the `input` object.
+
+**CRITICAL: Every variable declared in the operation header MUST be referenced in the query/mutation body.** Linear rejects queries with unused variables (`GRAPHQL_VALIDATION_FAILED`). Copy the exact patterns below — do not rename variables or restructure arguments.
+
+**Read an issue by ID:**
+```graphql
+query GetIssue($issueId: String!) {
+  issue(id: $issueId) {
+    id
+    identifier
+    title
+    description
+    state { id name type }
+    assignee { id }
+    labels { nodes { name } }
+    branchName
+    url
+  }
+}
+```
+
+**Read issue comments:**
+```graphql
+query GetIssueComments($issueId: String!) {
+  issue(id: $issueId) {
+    comments(first: 50) {
+      nodes { id body resolvedAt }
+    }
+  }
+}
+```
+
+**Create comment:**
+```graphql
+mutation CreateComment($issueId: String!, $body: String!) {
+  commentCreate(input: { issueId: $issueId, body: $body }) {
+    success
+    comment { id }
+  }
+}
+```
+
+**Update comment (`id` is a separate arg, not inside `input`):**
+```graphql
+mutation UpdateComment($commentId: String!, $body: String!) {
+  commentUpdate(id: $commentId, input: { body: $body }) {
+    success
+  }
+}
+```
+
+**Update issue state (`id` is a separate arg, not inside `input`):**
+```graphql
+mutation UpdateIssueState($issueId: String!, $stateId: String!) {
+  issueUpdate(id: $issueId, input: { stateId: $stateId }) {
+    success
+  }
+}
+```
+
+**Look up a workflow state ID by name:**
+```graphql
+query GetWorkflowState($issueId: String!, $stateName: String!) {
+  issue(id: $issueId) {
+    team {
+      states(filter: { name: { eq: $stateName } }, first: 1) {
+        nodes { id name }
+      }
+    }
+  }
+}
+```
+
+Common mistakes to avoid (ALL of these cause `GRAPHQL_VALIDATION_FAILED` errors):
+- Do NOT declare a variable and then not use it. Every `$variable` in the header must appear in the body.
+- Do NOT put `id` inside `input: { id: ..., ... }` — it must be `mutation(id: ..., input: { ... })`.
+- Do NOT use `issueComments` — use `issue(id: ...) { comments { nodes { ... } } }`.
+- Do NOT use `updateIssue` — the correct mutation is `issueUpdate`.
+- Do NOT use `issueUpdate(input: { id: ... })` — `id` is a top-level argument: `issueUpdate(id: ..., input: { ... })`.
+- Do NOT use `commentUpdate(input: { id: ... })` — `id` is a top-level argument: `commentUpdate(id: ..., input: { ... })`.
+- `WorkflowStateConnection` has no direct `id` field — always select `nodes { id name }`.
+- Do NOT guess field names. If a query fails, refer back to these exact patterns.
+
 ## Default posture
 
 - Start by determining the ticket's current status, then follow the matching flow for that status.
@@ -112,19 +187,23 @@ The agent should be able to talk to Linear, either via a configured Linear MCP s
 
 ## Related skills
 
+These names assume the repo has Symphony Pi's Pi skill pack available through `.pi/skills/` or a
+project-installed Symphony Pi package.
+
 - `linear`: interact with Linear.
 - `commit`: produce clean, logical commits during implementation.
 - `push`: keep remote branch current and publish updates.
 - `pull`: keep branch updated with latest `origin/main` before handoff.
-- `land`: when ticket reaches `Merging`, explicitly open and follow `.codex/skills/land/SKILL.md`, which includes the `land` loop.
+- `land`: when ticket reaches `Merging`, explicitly follow the `land` skill, which includes the `land` loop.
 
 ## Status map
 
 - `Backlog` -> out of scope for this workflow; do not modify.
 - `Todo` -> queued; immediately transition to `In Progress` before active work.
-  - Special case: if a PR is already attached, treat as feedback/rework loop (run full PR feedback sweep, address or explicitly push back, revalidate, return to `Human Review`).
+  - Special case: if a PR is already attached, treat as feedback/rework loop (run full PR feedback sweep, address or explicitly push back, revalidate, then return to the correct final handoff state for this workflow).
 - `In Progress` -> implementation actively underway.
-- `Human Review` -> PR is attached and validated; waiting on human approval.
+- `Agent Review` -> optional internal Symphony Pi review state used only when `auto_review` is enabled.
+- `Human Review` -> PR is attached, validated, and waiting on human approval.
 - `Merging` -> approved by human; execute the `land` skill flow (do not call `gh pr merge` directly).
 - `Rework` -> reviewer requested changes; planning + implementation required.
 - `Done` -> terminal state; no further action required.
@@ -138,8 +217,9 @@ The agent should be able to talk to Linear, either via a configured Linear MCP s
    - `Todo` -> immediately move to `In Progress`, then ensure bootstrap workpad comment exists (create if missing), then start execution flow.
      - If PR is already attached, start by reviewing all open PR comments and deciding required changes vs explicit pushback responses.
    - `In Progress` -> continue execution flow from current scratchpad comment.
+   - `Agent Review` -> wait for Symphony Pi's internal review result; only relevant when `auto_review` is enabled.
    - `Human Review` -> wait and poll for decision/review updates.
-   - `Merging` -> on entry, open and follow `.codex/skills/land/SKILL.md`; do not call `gh pr merge` directly.
+   - `Merging` -> on entry, follow the `land` skill; do not call `gh pr merge` directly.
    - `Rework` -> run rework flow.
    - `Done` -> do nothing and shut down.
 4. Check whether a PR already exists for the current branch and whether it is closed.
@@ -147,14 +227,14 @@ The agent should be able to talk to Linear, either via a configured Linear MCP s
    - Create a fresh branch from `origin/main` and restart execution flow as a new attempt.
 5. For `Todo` tickets, do startup sequencing in this exact order:
    - `update_issue(..., state: "In Progress")`
-   - find/create `## Codex Workpad` bootstrap comment
+   - find/create `## Agent Workpad` bootstrap comment
    - only then begin analysis/planning/implementation work.
 6. Add a short comment if state and issue content are inconsistent, then proceed with the safest flow.
 
 ## Step 1: Start/continue execution (Todo or In Progress)
 
 1.  Find or create a single persistent scratchpad comment for the issue:
-    - Search existing comments for a marker header: `## Codex Workpad`.
+    - Search existing comments for a marker header: `## Agent Workpad`.
     - Ignore resolved comments while searching; only active/unresolved comments are eligible to be reused as the live workpad.
     - If found, reuse that comment; do not create a new workpad comment.
     - If not found, create one workpad comment and use it for all updates.
@@ -184,7 +264,7 @@ The agent should be able to talk to Linear, either via a configured Linear MCP s
 
 ## PR feedback sweep protocol (required)
 
-When a ticket has an attached PR, run this protocol before moving to `Human Review`:
+When a ticket has an attached PR, run this protocol before moving to the final handoff state:
 
 1. Identify the PR number from issue links/attachments.
 2. Gather feedback from all channels:
@@ -203,14 +283,14 @@ When a ticket has an attached PR, run this protocol before moving to `Human Revi
 Use this only when completion is blocked by missing required tools or missing auth/permissions that cannot be resolved in-session.
 
 - GitHub is **not** a valid blocker by default. Always try fallback strategies first (alternate remote/auth mode, then continue publish/review flow).
-- Do not move to `Human Review` for GitHub access/auth until all fallback strategies have been attempted and documented in the workpad.
+- Do not move to `Agent Review` or `Human Review` for GitHub access/auth until all fallback strategies have been attempted and documented in the workpad.
 - If a non-GitHub required tool is missing, or required non-GitHub auth is unavailable, move the ticket to `Human Review` with a short blocker brief in the workpad that includes:
   - what is missing,
   - why it blocks required acceptance/validation,
   - exact human action needed to unblock.
 - Keep the brief concise and action-oriented; do not add extra top-level comments outside the workpad.
 
-## Step 2: Execution phase (Todo -> In Progress -> Human Review)
+## Step 2: Execution phase (Todo -> In Progress -> optional Agent Review -> Human Review)
 
 1.  Determine current repo state (`branch`, `git status`, `HEAD`) and verify the kickoff `pull` sync result is already recorded in the workpad before implementation continues.
 2.  If current issue state is `Todo`, move it to `In Progress`; otherwise leave the current state unchanged.
@@ -241,42 +321,49 @@ Use this only when completion is blocked by missing required tools or missing au
     - Do not include PR URL in the workpad comment; keep PR linkage on the issue via attachment/link fields.
     - Add a short `### Confusions` section at the bottom when any part of task execution was unclear/confusing, with concise bullets.
     - Do not post any additional completion summary comment.
-11. Before moving to `Human Review`, poll PR feedback and checks:
+11. Before moving to the final handoff state, poll PR feedback and checks:
     - Read the PR `Manual QA Plan` comment (when present) and use it to sharpen UI/runtime test coverage for the current change.
     - Run the full PR feedback sweep protocol.
     - Confirm PR checks are passing (green) after the latest changes.
     - Confirm every required ticket-provided validation/test-plan item is explicitly marked complete in the workpad.
     - Repeat this check-address-verify loop until no outstanding comments remain and checks are fully passing.
     - Re-open and refresh the workpad before state transition so `Plan`, `Acceptance Criteria`, and `Validation` exactly match completed work.
-12. Only then move issue to `Human Review`.
+12. Only then move issue to the correct final handoff state.
+    - If `auto_review` is enabled, move to `Agent Review`.
+    - Otherwise move directly to `Human Review`.
     - Exception: if blocked by missing required non-GitHub tools/auth per the blocked-access escape hatch, move to `Human Review` with the blocker brief and explicit unblock actions.
 13. For `Todo` tickets that already had a PR attached at kickoff:
     - Ensure all existing PR feedback was reviewed and resolved, including inline review comments (code changes or explicit, justified pushback response).
     - Ensure branch was pushed with any required updates.
-    - Then move to `Human Review`.
+    - Then move to `Agent Review` when `auto_review` is enabled; otherwise move to `Human Review`.
 
-## Step 3: Human Review and merge handling
+## Step 3: Optional Agent Review, Human Review, and merge handling
 
-1. When the issue is in `Human Review`, do not code or change ticket content.
-2. Poll for updates as needed, including GitHub PR review comments from humans and bots.
-3. If review feedback requires changes, move the issue to `Rework` and follow the rework flow.
-4. If approved, human moves the issue to `Merging`.
-5. When the issue is in `Merging`, open and follow `.codex/skills/land/SKILL.md`, then run the `land` skill in a loop until the PR is merged. Do not call `gh pr merge` directly.
-6. After merge is complete, move the issue to `Done`.
+1. When `auto_review` is enabled and the issue is in `Agent Review`, do not do more implementation work.
+2. Symphony Pi runs the internal auto-review pass from `Agent Review`.
+3. Symphony Pi posts the internal review verdict in Linear and then moves the issue to `Human Review`.
+4. This handoff happens whether the review passes, requests changes, or fails unexpectedly to produce a valid verdict.
+5. Humans read the internal review verdict during `Human Review` and decide whether to approve or move the issue to `Rework`.
+6. When the issue is in `Human Review`, do not code or change ticket content.
+7. Poll for updates as needed, including GitHub PR review comments from humans and bots.
+8. If review feedback requires changes, move the issue to `Rework` and follow the rework flow.
+9. If approved, human moves the issue to `Merging`.
+10. When the issue is in `Merging`, follow the `land` skill, then run the `land` skill in a loop until the PR is merged. Do not call `gh pr merge` directly.
+11. After merge is complete, move the issue to `Done`.
 
 ## Step 4: Rework handling
 
 1. Treat `Rework` as a full approach reset, not incremental patching.
 2. Re-read the full issue body and all human comments; explicitly identify what will be done differently this attempt.
 3. Close the existing PR tied to the issue.
-4. Remove the existing `## Codex Workpad` comment from the issue.
+4. Remove the existing `## Agent Workpad` comment from the issue.
 5. Create a fresh branch from `origin/main`.
 6. Start over from the normal kickoff flow:
    - If current issue state is `Todo`, move it to `In Progress`; otherwise keep the current state.
-   - Create a new bootstrap `## Codex Workpad` comment.
+   - Create a new bootstrap `## Agent Workpad` comment.
    - Build a fresh plan/checklist and execute end-to-end.
 
-## Completion bar before Human Review
+## Completion bar before final handoff
 
 - Step 1/2 checklist is fully complete and accurately reflected in the single workpad comment.
 - Acceptance criteria and required ticket-provided validation items are complete.
@@ -292,7 +379,7 @@ Use this only when completion is blocked by missing required tools or missing au
 - For closed/merged branch PRs, create a new branch from `origin/main` and restart from reproduction/planning as if starting fresh.
 - If issue state is `Backlog`, do not modify it; wait for human to move to `Todo`.
 - Do not edit the issue body/description for planning or progress tracking.
-- Use exactly one persistent workpad comment (`## Codex Workpad`) per issue.
+- Use exactly one persistent workpad comment (`## Agent Workpad`) per issue.
 - If comment editing is unavailable in-session, use the update script. Only report blocked if both MCP editing and script-based editing are unavailable.
 - Temporary proof edits are allowed only for local verification and must be reverted before commit.
 - If out-of-scope improvements are found, create a separate Backlog issue rather
@@ -300,7 +387,7 @@ Use this only when completion is blocked by missing required tools or missing au
   title/description/acceptance criteria, same-project assignment, a `related`
   link to the current issue, and `blockedBy` when the follow-up depends on the
   current issue.
-- Do not move to `Human Review` unless the `Completion bar before Human Review` is satisfied.
+- Do not move to `Agent Review` or `Human Review` unless the `Completion bar before final handoff` is satisfied.
 - In `Human Review`, do not make changes; wait and poll.
 - If state is terminal (`Done`), do nothing and shut down.
 - Keep issue text concise, specific, and reviewer-oriented.
@@ -311,7 +398,7 @@ Use this only when completion is blocked by missing required tools or missing au
 Use this exact structure for the persistent workpad comment and keep it updated in place throughout execution:
 
 ````md
-## Codex Workpad
+## Agent Workpad
 
 ```text
 <hostname>:<abs-path>@<short-sha>

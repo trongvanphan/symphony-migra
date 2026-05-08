@@ -8,14 +8,34 @@ defmodule SymphonyElixir.LiveE2ETest do
   @moduletag timeout: 300_000
 
   @default_team_key "SYME2E"
-  @default_docker_auth_json Path.join(System.user_home!(), ".codex/auth.json")
-  @docker_worker_count 2
-  @docker_support_dir Path.expand("../support/live_e2e_docker", __DIR__)
-  @docker_compose_file Path.join(@docker_support_dir, "docker-compose.yml")
   @result_file "LIVE_E2E_RESULT.txt"
-  @live_e2e_skip_reason if(System.get_env("SYMPHONY_RUN_LIVE_E2E") != "1",
-                          do: "set SYMPHONY_RUN_LIVE_E2E=1 to enable the real Linear/Codex end-to-end test"
-                        )
+  @continuation_result_file "LIVE_E2E_CONTINUATION_RESULT.txt"
+  @live_e2e_skip_reason (cond do
+                           System.get_env("SYMPHONY_RUN_LIVE_E2E") != "1" ->
+                             "set SYMPHONY_RUN_LIVE_E2E=1 to enable the real Linear/Pi end-to-end test"
+
+                           is_nil(System.find_executable(System.get_env("SYMPHONY_LIVE_PI_COMMAND") || "pi")) ->
+                             "real Pi live test requires `pi` on PATH"
+
+                           System.get_env("LINEAR_API_KEY") in [nil, ""] ->
+                             "real Linear live test requires LINEAR_API_KEY"
+
+                           true ->
+                             nil
+                         end)
+  @live_ssh_e2e_skip_reason (cond do
+                               @live_e2e_skip_reason != nil ->
+                                 @live_e2e_skip_reason
+
+                               System.get_env("SYMPHONY_LIVE_SSH_WORKER_HOST") in [nil, ""] ->
+                                 "set SYMPHONY_LIVE_SSH_WORKER_HOST to enable the real SSH worker live test"
+
+                               is_nil(System.find_executable("ssh")) ->
+                                 "real SSH worker live test requires `ssh` on PATH"
+
+                               true ->
+                                 nil
+                             end)
 
   @team_query """
   query SymphonyLiveE2ETeam($key: String!) {
@@ -121,13 +141,274 @@ defmodule SymphonyElixir.LiveE2ETest do
   """
 
   @tag skip: @live_e2e_skip_reason
-  test "creates a real Linear project and issue with a local worker" do
-    run_live_issue_flow!(:local)
+  test "creates a real Linear project and issue, then runs a real Pi turn" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-live-e2e-#{System.unique_integer([:positive])}"
+      )
+
+    workflow_root = Path.join(test_root, "workflow")
+    workflow_file = Path.join(workflow_root, "WORKFLOW.md")
+    workspace_root = Path.join(test_root, "workspaces")
+    team_key = System.get_env("SYMPHONY_LIVE_LINEAR_TEAM_KEY") || @default_team_key
+    pi_command = System.get_env("SYMPHONY_LIVE_PI_COMMAND") || "pi"
+    original_workflow_path = Workflow.workflow_file_path()
+
+    File.mkdir_p!(workflow_root)
+
+    try do
+      Workflow.set_workflow_file_path(workflow_file)
+
+      write_workflow_file!(workflow_file,
+        tracker_api_token: "$LINEAR_API_KEY",
+        tracker_project_slug: "bootstrap",
+        workspace_root: workspace_root,
+        agent_runtime_backend: "pi",
+        pi_command: pi_command,
+        observability_enabled: false
+      )
+
+      team = fetch_team!(team_key)
+      active_state = active_state!(team)
+      completed_project_status = completed_project_status!()
+      terminal_states = terminal_state_names(team)
+
+      project =
+        create_project!(
+          team["id"],
+          "Symphony Live E2E #{System.unique_integer([:positive])}"
+        )
+
+      issue =
+        create_issue!(
+          team["id"],
+          project["id"],
+          active_state["id"],
+          "Symphony live e2e issue for #{project["name"]}"
+        )
+
+      write_workflow_file!(workflow_file,
+        tracker_api_token: "$LINEAR_API_KEY",
+        tracker_project_slug: project["slugId"],
+        tracker_active_states: [active_state["name"]],
+        tracker_terminal_states: terminal_states,
+        workspace_root: workspace_root,
+        agent_runtime_backend: "pi",
+        pi_command: pi_command,
+        pi_turn_timeout_ms: 600_000,
+        pi_stall_timeout_ms: 600_000,
+        observability_enabled: false,
+        prompt: live_prompt(project["slugId"])
+      )
+
+      assert :ok = AgentRunner.run(issue, nil, max_turns: 1)
+
+      result_path = Path.join([workspace_root, issue.identifier, @result_file])
+      assert File.exists?(result_path)
+      assert File.read!(result_path) == expected_result(issue.identifier, project["slugId"])
+
+      issue_snapshot = fetch_issue_details!(issue.id)
+      assert issue_completed?(issue_snapshot)
+      assert issue_has_comment?(issue_snapshot, expected_comment(issue.identifier, project["slugId"]))
+
+      assert :ok = complete_project(project["id"], completed_project_status["id"])
+    after
+      Workflow.set_workflow_file_path(original_workflow_path)
+      File.rm_rf(test_root)
+    end
   end
 
   @tag skip: @live_e2e_skip_reason
-  test "creates a real Linear project and issue with an ssh worker" do
-    run_live_issue_flow!(:ssh)
+  test "reuses the same Pi session across a real continuation turn" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-live-continuation-e2e-#{System.unique_integer([:positive])}"
+      )
+
+    workflow_root = Path.join(test_root, "workflow")
+    workflow_file = Path.join(workflow_root, "WORKFLOW.md")
+    workspace_root = Path.join(test_root, "workspaces")
+    team_key = System.get_env("SYMPHONY_LIVE_LINEAR_TEAM_KEY") || @default_team_key
+    pi_command = System.get_env("SYMPHONY_LIVE_PI_COMMAND") || "pi"
+    original_workflow_path = Workflow.workflow_file_path()
+
+    File.mkdir_p!(workflow_root)
+
+    try do
+      Workflow.set_workflow_file_path(workflow_file)
+
+      write_workflow_file!(workflow_file,
+        tracker_api_token: "$LINEAR_API_KEY",
+        tracker_project_slug: "bootstrap",
+        workspace_root: workspace_root,
+        agent_runtime_backend: "pi",
+        pi_command: pi_command,
+        observability_enabled: false
+      )
+
+      team = fetch_team!(team_key)
+      active_state = active_state!(team)
+      completed_project_status = completed_project_status!()
+      terminal_states = terminal_state_names(team)
+
+      project =
+        create_project!(
+          team["id"],
+          "Symphony Live Continuation E2E #{System.unique_integer([:positive])}"
+        )
+
+      issue =
+        create_issue!(
+          team["id"],
+          project["id"],
+          active_state["id"],
+          "Symphony live continuation e2e issue for #{project["name"]}"
+        )
+
+      write_workflow_file!(workflow_file,
+        tracker_api_token: "$LINEAR_API_KEY",
+        tracker_project_slug: project["slugId"],
+        tracker_active_states: [active_state["name"]],
+        tracker_terminal_states: terminal_states,
+        workspace_root: workspace_root,
+        agent_runtime_backend: "pi",
+        pi_command: pi_command,
+        pi_turn_timeout_ms: 600_000,
+        pi_stall_timeout_ms: 600_000,
+        observability_enabled: false,
+        prompt: live_continuation_prompt(project["slugId"])
+      )
+
+      assert :ok = AgentRunner.run(issue, self(), max_turns: 2)
+
+      result_path = Path.join([workspace_root, issue.identifier, @continuation_result_file])
+      assert File.exists?(result_path)
+
+      assert File.read!(result_path) ==
+               expected_continuation_result(issue.identifier, project["slugId"])
+
+      issue_snapshot = fetch_issue_details!(issue.id)
+      assert issue_completed?(issue_snapshot)
+
+      assert issue_has_comment?(
+               issue_snapshot,
+               expected_continuation_comment(issue.identifier, project["slugId"], 1)
+             )
+
+      assert issue_has_comment?(
+               issue_snapshot,
+               expected_continuation_comment(issue.identifier, project["slugId"], 2)
+             )
+
+      updates = collect_runtime_updates(issue.id)
+      session_updates = Enum.filter(updates, &(&1.event == :session_started))
+
+      assert length(session_updates) == 2,
+             "expected 2 :session_started updates, got #{length(session_updates)}"
+
+      [turn_1, turn_2] = session_updates
+
+      assert String.ends_with?(turn_1.session_id, "-turn-1")
+      assert String.ends_with?(turn_2.session_id, "-turn-2")
+      assert turn_1.session_id != turn_2.session_id
+      assert base_session_id(turn_1.session_id) == base_session_id(turn_2.session_id)
+
+      assert :ok = complete_project(project["id"], completed_project_status["id"])
+    after
+      Workflow.set_workflow_file_path(original_workflow_path)
+      File.rm_rf(test_root)
+    end
+  end
+
+  @tag skip: @live_ssh_e2e_skip_reason
+  test "runs a real Pi turn on an SSH worker" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-live-ssh-e2e-#{System.unique_integer([:positive])}"
+      )
+
+    workflow_root = Path.join(test_root, "workflow")
+    workflow_file = Path.join(workflow_root, "WORKFLOW.md")
+    worker_host = System.fetch_env!("SYMPHONY_LIVE_SSH_WORKER_HOST")
+
+    remote_workspace_root =
+      System.get_env("SYMPHONY_LIVE_SSH_WORKSPACE_ROOT") || "~/.symphony-pi-live-workspaces"
+
+    team_key = System.get_env("SYMPHONY_LIVE_LINEAR_TEAM_KEY") || @default_team_key
+    pi_command = System.get_env("SYMPHONY_LIVE_REMOTE_PI_COMMAND") || System.get_env("SYMPHONY_LIVE_PI_COMMAND") || "pi"
+    original_workflow_path = Workflow.workflow_file_path()
+
+    File.mkdir_p!(workflow_root)
+
+    try do
+      Workflow.set_workflow_file_path(workflow_file)
+
+      write_workflow_file!(workflow_file,
+        tracker_api_token: "$LINEAR_API_KEY",
+        tracker_project_slug: "bootstrap",
+        workspace_root: remote_workspace_root,
+        agent_runtime_backend: "pi",
+        pi_command: pi_command,
+        worker_ssh_hosts: [worker_host],
+        observability_enabled: false
+      )
+
+      team = fetch_team!(team_key)
+      active_state = active_state!(team)
+      completed_project_status = completed_project_status!()
+      terminal_states = terminal_state_names(team)
+
+      project =
+        create_project!(
+          team["id"],
+          "Symphony Live SSH E2E #{System.unique_integer([:positive])}"
+        )
+
+      issue =
+        create_issue!(
+          team["id"],
+          project["id"],
+          active_state["id"],
+          "Symphony live SSH e2e issue for #{project["name"]}"
+        )
+
+      write_workflow_file!(workflow_file,
+        tracker_api_token: "$LINEAR_API_KEY",
+        tracker_project_slug: project["slugId"],
+        tracker_active_states: [active_state["name"]],
+        tracker_terminal_states: terminal_states,
+        workspace_root: remote_workspace_root,
+        agent_runtime_backend: "pi",
+        pi_command: pi_command,
+        pi_turn_timeout_ms: 600_000,
+        pi_stall_timeout_ms: 600_000,
+        worker_ssh_hosts: [worker_host],
+        observability_enabled: false,
+        prompt: live_prompt(project["slugId"])
+      )
+
+      assert :ok = AgentRunner.run(issue, self(), max_turns: 1, worker_host: worker_host)
+      issue_id = issue.id
+
+      assert_receive {:worker_runtime_info, ^issue_id, %{worker_host: ^worker_host}}, 5_000
+
+      assert read_remote_file!(worker_host, remote_workspace_root, issue.identifier, @result_file) ==
+               expected_result(issue.identifier, project["slugId"])
+
+      issue_snapshot = fetch_issue_details!(issue.id)
+      assert issue_completed?(issue_snapshot)
+      assert issue_has_comment?(issue_snapshot, expected_comment(issue.identifier, project["slugId"]))
+
+      assert :ok = complete_project(project["id"], completed_project_status["id"])
+
+      assert :ok = Workspace.remove_issue_workspaces(issue.identifier, worker_host)
+    after
+      Workflow.set_workflow_file_path(original_workflow_path)
+      File.rm_rf(test_root)
+    end
   end
 
   defp fetch_team!(team_key) do
@@ -156,16 +437,6 @@ defmodule SymphonyElixir.LiveE2ETest do
     |> Enum.map(& &1["name"])
     |> case do
       [] -> ["Done", "Canceled", "Cancelled"]
-      names -> names
-    end
-  end
-
-  defp active_state_names(%{"states" => %{"nodes" => states}}) when is_list(states) do
-    states
-    |> Enum.reject(&(&1["type"] in ["completed", "canceled"]))
-    |> Enum.map(& &1["name"])
-    |> case do
-      [] -> ["Todo", "In Progress", "In Review"]
       names -> names
     end
   end
@@ -323,11 +594,9 @@ defmodule SymphonyElixir.LiveE2ETest do
     project_slug=#{project_slug}
 
     Step 2:
-    You must use the `linear_graphql` tool to query the current issue by `{{ issue.id }}` and read:
+    Use the `linear_graphql` tool to query the current issue by `{{ issue.id }}` and read:
     - existing comments
     - team workflow states
-
-    A turn that only creates the file is incomplete. Do not stop after Step 1.
 
     If the exact comment body below is not already present, post exactly one comment on the current issue with this exact body:
     #{expected_comment("{{ issue.identifier }}", project_slug)}
@@ -396,407 +665,132 @@ defmodule SymphonyElixir.LiveE2ETest do
     "Symphony live e2e comment\nidentifier=#{issue_identifier}\nproject_slug=#{project_slug}"
   end
 
-  defp receive_runtime_info!(issue_id) do
-    receive do
-      {:worker_runtime_info, ^issue_id, %{workspace_path: workspace_path} = runtime_info}
-      when is_binary(workspace_path) ->
-        runtime_info
+  defp live_continuation_prompt(project_slug) do
+    """
+    You are running a real Symphony continuation end-to-end test.
 
-      {:codex_worker_update, ^issue_id, _message} ->
-        receive_runtime_info!(issue_id)
+    The current working directory is the workspace root.
+
+    Always start by using the `linear_graphql` tool to query the current issue by `{{ issue.id }}` and read:
+    - existing comments
+    - team workflow states
+
+    First-turn comment body:
+    #{expected_continuation_comment("{{ issue.identifier }}", project_slug, 1)}
+
+    Second-turn comment body:
+    #{expected_continuation_comment("{{ issue.identifier }}", project_slug, 2)}
+
+    Continuation result file name:
+    #{@continuation_result_file}
+
+    If the first-turn comment body is NOT present yet:
+    1. Create `#{@continuation_result_file}` with exactly this content:
+
+    ```sh
+    cat > #{@continuation_result_file} <<'EOF'
+    identifier={{ issue.identifier }}
+    project_slug=#{project_slug}
+    continuation_turn=1
+    EOF
+    ```
+
+    2. Post exactly one comment with the first-turn body above.
+    3. Verify the file and comment exist.
+    4. Do NOT change the issue state in this turn.
+    5. End the turn once those two first-turn outcomes are true.
+
+    If the first-turn comment body IS present but the second-turn comment body is NOT present yet:
+    1. Overwrite `#{@continuation_result_file}` with exactly this content:
+
+    ```sh
+    cat > #{@continuation_result_file} <<'EOF'
+    identifier={{ issue.identifier }}
+    project_slug=#{project_slug}
+    continuation_turn=1
+    continuation_turn=2
+    EOF
+    ```
+
+    2. Post exactly one comment with the second-turn body above.
+    3. Choose a workflow state whose `type` is `completed`.
+    4. Move the current issue to that completed state.
+    5. Verify:
+       - the file content matches exactly
+       - both comment bodies are present
+       - the issue state type is `completed`
+
+    Do not ask for approval.
+    """
+  end
+
+  defp expected_continuation_result(issue_identifier, project_slug) do
+    "identifier=#{issue_identifier}\nproject_slug=#{project_slug}\ncontinuation_turn=1\ncontinuation_turn=2\n"
+  end
+
+  defp expected_continuation_comment(issue_identifier, project_slug, turn) when turn in [1, 2] do
+    "Symphony live continuation comment turn #{turn}\nidentifier=#{issue_identifier}\nproject_slug=#{project_slug}"
+  end
+
+  defp collect_runtime_updates(issue_id, timeout_ms \\ 500, acc \\ [])
+
+  defp collect_runtime_updates(issue_id, timeout_ms, acc) do
+    receive do
+      {:runtime_worker_update, ^issue_id, update} ->
+        collect_runtime_updates(issue_id, timeout_ms, [update | acc])
     after
-      5_000 ->
-        flunk("timed out waiting for worker runtime info for #{inspect(issue_id)}")
+      timeout_ms -> Enum.reverse(acc)
     end
   end
 
-  defp read_worker_result!(%{worker_host: nil, workspace_path: workspace_path}, result_file)
-       when is_binary(workspace_path) and is_binary(result_file) do
-    File.read!(Path.join(workspace_path, result_file))
+  defp base_session_id(session_id) when is_binary(session_id) do
+    case String.split(session_id, "-turn-", parts: 2) do
+      [base, _turn] -> base
+      _ -> session_id
+    end
   end
 
-  defp read_worker_result!(%{worker_host: worker_host, workspace_path: workspace_path}, result_file)
-       when is_binary(worker_host) and is_binary(workspace_path) and is_binary(result_file) do
-    remote_result_path = Path.join(workspace_path, result_file)
+  defp read_remote_file!(worker_host, workspace_root, issue_identifier, file_name)
+       when is_binary(worker_host) and is_binary(workspace_root) and is_binary(issue_identifier) do
+    remote_workspace = Path.join(workspace_root, safe_identifier(issue_identifier))
 
-    case SSH.run(worker_host, "cat #{shell_escape(remote_result_path)}", stderr_to_stdout: true) do
+    script =
+      [
+        "set -eu",
+        remote_shell_assign("workspace", remote_workspace),
+        "cat \"$workspace/#{file_name}\""
+      ]
+      |> Enum.join("\n")
+
+    case SSH.run(worker_host, script, stderr_to_stdout: true) do
       {:ok, {output, 0}} ->
         output
 
       {:ok, {output, status}} ->
-        flunk("failed to read remote result from #{worker_host}:#{remote_result_path} (status #{status}): #{inspect(output)}")
+        flunk("expected remote file read to succeed, got exit #{status}: #{inspect(output)}")
 
       {:error, reason} ->
-        flunk("failed to read remote result from #{worker_host}:#{remote_result_path}: #{inspect(reason)}")
+        flunk("expected remote file read to succeed, got SSH error: #{inspect(reason)}")
     end
+  end
+
+  defp safe_identifier(identifier) do
+    String.replace(identifier || "issue", ~r/[^a-zA-Z0-9._-]/, "_")
+  end
+
+  defp remote_shell_assign(variable_name, raw_path)
+       when is_binary(variable_name) and is_binary(raw_path) do
+    [
+      "#{variable_name}=#{shell_escape(raw_path)}",
+      "case \"$#{variable_name}\" in",
+      "  '~') #{variable_name}=\"$HOME\" ;;",
+      "  '~/'*) " <> variable_name <> "=\"$HOME/${" <> variable_name <> "#~/}\" ;;",
+      "esac"
+    ]
+    |> Enum.join("\n")
   end
 
   defp shell_escape(value) when is_binary(value) do
     "'" <> String.replace(value, "'", "'\"'\"'") <> "'"
-  end
-
-  defp run_live_issue_flow!(backend) when backend in [:local, :ssh] do
-    run_id = "symphony-live-e2e-#{backend}-#{System.unique_integer([:positive])}"
-    test_root = Path.join(System.tmp_dir!(), run_id)
-    workflow_root = Path.join(test_root, "workflow")
-    workflow_file = Path.join(workflow_root, "WORKFLOW.md")
-    worker_setup = live_worker_setup!(backend, run_id, test_root)
-    team_key = System.get_env("SYMPHONY_LIVE_LINEAR_TEAM_KEY") || @default_team_key
-    original_workflow_path = Workflow.workflow_file_path()
-    orchestrator_pid = Process.whereis(SymphonyElixir.Orchestrator)
-
-    File.mkdir_p!(workflow_root)
-
-    try do
-      if is_pid(orchestrator_pid) do
-        assert :ok = Supervisor.terminate_child(SymphonyElixir.Supervisor, SymphonyElixir.Orchestrator)
-      end
-
-      Workflow.set_workflow_file_path(workflow_file)
-
-      write_workflow_file!(workflow_file,
-        tracker_api_token: "$LINEAR_API_KEY",
-        tracker_project_slug: "bootstrap",
-        workspace_root: worker_setup.workspace_root,
-        worker_ssh_hosts: worker_setup.ssh_worker_hosts,
-        codex_command: worker_setup.codex_command,
-        codex_approval_policy: "never",
-        observability_enabled: false
-      )
-
-      team = fetch_team!(team_key)
-      active_state = active_state!(team)
-      completed_project_status = completed_project_status!()
-      terminal_states = terminal_state_names(team)
-
-      project =
-        create_project!(
-          team["id"],
-          "Symphony Live E2E #{backend} #{System.unique_integer([:positive])}"
-        )
-
-      issue =
-        create_issue!(
-          team["id"],
-          project["id"],
-          active_state["id"],
-          "Symphony live e2e #{backend} issue for #{project["name"]}"
-        )
-
-      write_workflow_file!(workflow_file,
-        tracker_api_token: "$LINEAR_API_KEY",
-        tracker_project_slug: project["slugId"],
-        tracker_active_states: active_state_names(team),
-        tracker_terminal_states: terminal_states,
-        workspace_root: worker_setup.workspace_root,
-        worker_ssh_hosts: worker_setup.ssh_worker_hosts,
-        codex_command: worker_setup.codex_command,
-        codex_approval_policy: "never",
-        codex_turn_timeout_ms: 600_000,
-        codex_stall_timeout_ms: 600_000,
-        observability_enabled: false,
-        prompt: live_prompt(project["slugId"])
-      )
-
-      assert :ok = AgentRunner.run(issue, self(), max_turns: 3)
-
-      runtime_info = receive_runtime_info!(issue.id)
-
-      assert read_worker_result!(runtime_info, @result_file) ==
-               expected_result(issue.identifier, project["slugId"])
-
-      issue_snapshot = fetch_issue_details!(issue.id)
-      assert issue_completed?(issue_snapshot)
-      assert issue_has_comment?(issue_snapshot, expected_comment(issue.identifier, project["slugId"]))
-
-      assert :ok = complete_project(project["id"], completed_project_status["id"])
-    after
-      restart_orchestrator_if_needed()
-      cleanup_live_worker_setup(worker_setup)
-      Workflow.set_workflow_file_path(original_workflow_path)
-      File.rm_rf(test_root)
-    end
-  end
-
-  defp live_worker_setup!(:local, _run_id, test_root) when is_binary(test_root) do
-    %{
-      cleanup: fn -> :ok end,
-      codex_command: "codex app-server",
-      ssh_worker_hosts: [],
-      workspace_root: Path.join(test_root, "workspaces")
-    }
-  end
-
-  defp live_worker_setup!(:ssh, run_id, test_root) when is_binary(run_id) and is_binary(test_root) do
-    case live_ssh_worker_hosts() do
-      [] ->
-        live_docker_worker_setup!(run_id, test_root)
-
-      _hosts ->
-        live_ssh_worker_setup!(run_id)
-    end
-  end
-
-  defp cleanup_live_worker_setup(%{cleanup: cleanup}) when is_function(cleanup, 0) do
-    cleanup.()
-  end
-
-  defp cleanup_live_worker_setup(_worker_setup), do: :ok
-
-  defp restart_orchestrator_if_needed do
-    if is_nil(Process.whereis(SymphonyElixir.Orchestrator)) do
-      case Supervisor.restart_child(SymphonyElixir.Supervisor, SymphonyElixir.Orchestrator) do
-        {:ok, _pid} -> :ok
-        {:error, {:already_started, _pid}} -> :ok
-      end
-    end
-  end
-
-  defp live_ssh_worker_setup!(run_id) when is_binary(run_id) do
-    ssh_worker_hosts = live_ssh_worker_hosts()
-    remote_test_root = Path.join(shared_remote_home!(ssh_worker_hosts), ".#{run_id}")
-    remote_workspace_root = "~/.#{run_id}/workspaces"
-
-    %{
-      cleanup: fn -> cleanup_remote_test_root(remote_test_root, ssh_worker_hosts) end,
-      codex_command: "codex app-server",
-      ssh_worker_hosts: ssh_worker_hosts,
-      workspace_root: remote_workspace_root
-    }
-  end
-
-  defp live_docker_worker_setup!(run_id, test_root) when is_binary(run_id) and is_binary(test_root) do
-    ssh_root = Path.join(test_root, "live-docker-ssh")
-    key_path = Path.join(ssh_root, "id_ed25519")
-    config_path = Path.join(ssh_root, "config")
-    auth_json_path = @default_docker_auth_json
-    worker_ports = reserve_tcp_ports(@docker_worker_count)
-    worker_hosts = Enum.map(worker_ports, &"localhost:#{&1}")
-    project_name = docker_project_name(run_id)
-    previous_ssh_config = System.get_env("SYMPHONY_SSH_CONFIG")
-
-    base_cleanup = fn ->
-      restore_env("SYMPHONY_SSH_CONFIG", previous_ssh_config)
-      docker_compose_down(project_name, docker_compose_env(worker_ports, auth_json_path, key_path <> ".pub"))
-    end
-
-    result =
-      try do
-        File.mkdir_p!(ssh_root)
-        generate_ssh_keypair!(key_path)
-        write_docker_ssh_config!(config_path, key_path)
-        System.put_env("SYMPHONY_SSH_CONFIG", config_path)
-
-        docker_compose_up!(project_name, docker_compose_env(worker_ports, auth_json_path, key_path <> ".pub"))
-        wait_for_ssh_hosts!(worker_hosts)
-        remote_test_root = Path.join(shared_remote_home!(worker_hosts), ".#{run_id}")
-        remote_workspace_root = "~/.#{run_id}/workspaces"
-
-        %{
-          cleanup: fn ->
-            cleanup_remote_test_root(remote_test_root, worker_hosts)
-            base_cleanup.()
-          end,
-          codex_command: "codex app-server",
-          ssh_worker_hosts: worker_hosts,
-          workspace_root: remote_workspace_root
-        }
-      rescue
-        error ->
-          {:error, error, __STACKTRACE__}
-      catch
-        kind, reason ->
-          {:caught, kind, reason, __STACKTRACE__}
-      end
-
-    case result do
-      %{ssh_worker_hosts: _hosts} = worker_setup ->
-        worker_setup
-
-      {:error, error, stacktrace} ->
-        base_cleanup.()
-        reraise(error, stacktrace)
-
-      {:caught, kind, reason, stacktrace} ->
-        base_cleanup.()
-        :erlang.raise(kind, reason, stacktrace)
-    end
-  end
-
-  defp live_ssh_worker_hosts do
-    System.get_env("SYMPHONY_LIVE_SSH_WORKER_HOSTS", "")
-    |> String.split(",", trim: true)
-    |> Enum.map(&String.trim/1)
-    |> Enum.reject(&(&1 == ""))
-  end
-
-  defp cleanup_remote_test_root(test_root, ssh_worker_hosts)
-       when is_binary(test_root) and is_list(ssh_worker_hosts) do
-    Enum.each(ssh_worker_hosts, fn worker_host ->
-      _ = SSH.run(worker_host, "rm -rf #{shell_escape(test_root)}", stderr_to_stdout: true)
-    end)
-  end
-
-  defp shared_remote_home!([first_host | rest] = worker_hosts) when is_binary(first_host) and rest != [] do
-    homes =
-      worker_hosts
-      |> Enum.map(fn worker_host -> {worker_host, remote_home!(worker_host)} end)
-
-    [{_host, home} | _remaining] = homes
-
-    if Enum.all?(homes, fn {_host, other_home} -> other_home == home end) do
-      home
-    else
-      flunk("expected all live SSH workers to share one home directory, got: #{inspect(homes)}")
-    end
-  end
-
-  defp shared_remote_home!([worker_host]) when is_binary(worker_host), do: remote_home!(worker_host)
-  defp shared_remote_home!(_worker_hosts), do: flunk("expected at least one live SSH worker host")
-
-  defp remote_home!(worker_host) when is_binary(worker_host) do
-    case SSH.run(worker_host, "printf '%s\\n' \"$HOME\"", stderr_to_stdout: true) do
-      {:ok, {output, 0}} ->
-        output
-        |> String.trim()
-        |> case do
-          "" -> flunk("expected non-empty remote home for #{worker_host}")
-          home -> home
-        end
-
-      {:ok, {output, status}} ->
-        flunk("failed to resolve remote home for #{worker_host} (status #{status}): #{inspect(output)}")
-
-      {:error, reason} ->
-        flunk("failed to resolve remote home for #{worker_host}: #{inspect(reason)}")
-    end
-  end
-
-  defp reserve_tcp_ports(count) when is_integer(count) and count > 0 do
-    reserve_tcp_ports(count, MapSet.new(), [])
-  end
-
-  defp reserve_tcp_ports(0, _seen, ports), do: Enum.reverse(ports)
-
-  defp reserve_tcp_ports(remaining, seen, ports) do
-    port = reserve_tcp_port!()
-
-    if MapSet.member?(seen, port) do
-      reserve_tcp_ports(remaining, seen, ports)
-    else
-      reserve_tcp_ports(remaining - 1, MapSet.put(seen, port), [port | ports])
-    end
-  end
-
-  defp reserve_tcp_port! do
-    {:ok, socket} = :gen_tcp.listen(0, [:binary, {:active, false}, {:reuseaddr, true}])
-    {:ok, port} = :inet.port(socket)
-    :ok = :gen_tcp.close(socket)
-    port
-  end
-
-  defp generate_ssh_keypair!(key_path) when is_binary(key_path) do
-    case System.find_executable("ssh-keygen") do
-      nil ->
-        flunk("docker worker mode requires `ssh-keygen` on PATH")
-
-      executable ->
-        key_dir = Path.dirname(key_path)
-        File.mkdir_p!(key_dir)
-        File.rm_rf(key_path)
-        File.rm_rf(key_path <> ".pub")
-
-        case System.cmd(executable, ["-q", "-t", "ed25519", "-N", "", "-f", key_path], stderr_to_stdout: true) do
-          {_output, 0} -> :ok
-          {output, status} -> flunk("failed to generate live docker ssh key (status #{status}): #{inspect(output)}")
-        end
-    end
-  end
-
-  defp write_docker_ssh_config!(config_path, key_path)
-       when is_binary(config_path) and is_binary(key_path) do
-    config_contents = """
-    Host localhost 127.0.0.1
-      User root
-      IdentityFile #{key_path}
-      IdentitiesOnly yes
-      StrictHostKeyChecking no
-      UserKnownHostsFile /dev/null
-      LogLevel ERROR
-    """
-
-    File.mkdir_p!(Path.dirname(config_path))
-    File.write!(config_path, config_contents)
-  end
-
-  defp docker_project_name(run_id) when is_binary(run_id) do
-    run_id
-    |> String.downcase()
-    |> String.replace(~r/[^a-z0-9_-]/, "-")
-  end
-
-  defp docker_compose_env(worker_ports, auth_json_path, authorized_key_path)
-       when is_list(worker_ports) and is_binary(auth_json_path) and is_binary(authorized_key_path) do
-    [
-      {"SYMPHONY_LIVE_DOCKER_AUTH_JSON", auth_json_path},
-      {"SYMPHONY_LIVE_DOCKER_AUTHORIZED_KEY", authorized_key_path},
-      {"SYMPHONY_LIVE_DOCKER_WORKER_1_PORT", Integer.to_string(Enum.at(worker_ports, 0))},
-      {"SYMPHONY_LIVE_DOCKER_WORKER_2_PORT", Integer.to_string(Enum.at(worker_ports, 1))}
-    ]
-  end
-
-  defp docker_compose_up!(project_name, env) when is_binary(project_name) and is_list(env) do
-    args = ["compose", "-f", @docker_compose_file, "-p", project_name, "up", "-d", "--build"]
-
-    case System.cmd("docker", args, cd: @docker_support_dir, env: env, stderr_to_stdout: true) do
-      {_output, 0} ->
-        :ok
-
-      {output, status} ->
-        flunk("failed to start live docker workers (status #{status}): #{inspect(output)}")
-    end
-  end
-
-  defp docker_compose_down(project_name, env) when is_binary(project_name) and is_list(env) do
-    _ =
-      System.cmd(
-        "docker",
-        ["compose", "-f", @docker_compose_file, "-p", project_name, "down", "-v", "--remove-orphans"],
-        cd: @docker_support_dir,
-        env: env,
-        stderr_to_stdout: true
-      )
-
-    :ok
-  end
-
-  defp wait_for_ssh_hosts!(worker_hosts) when is_list(worker_hosts) do
-    deadline = System.monotonic_time(:millisecond) + 60_000
-
-    Enum.each(worker_hosts, fn worker_host ->
-      wait_for_ssh_host!(worker_host, deadline)
-    end)
-  end
-
-  defp wait_for_ssh_host!(worker_host, deadline_ms) when is_binary(worker_host) do
-    case SSH.run(worker_host, "printf ready", stderr_to_stdout: true) do
-      {:ok, {"ready", 0}} ->
-        :ok
-
-      {:ok, {_output, _status}} ->
-        retry_or_flunk_ssh_host(worker_host, deadline_ms)
-
-      {:error, _reason} ->
-        retry_or_flunk_ssh_host(worker_host, deadline_ms)
-    end
-  end
-
-  defp retry_or_flunk_ssh_host(worker_host, deadline_ms) do
-    if System.monotonic_time(:millisecond) < deadline_ms do
-      Process.sleep(1_000)
-      wait_for_ssh_host!(worker_host, deadline_ms)
-    else
-      flunk("timed out waiting for SSH worker #{worker_host} to accept connections")
-    end
   end
 end

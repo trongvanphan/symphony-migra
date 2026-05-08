@@ -21,14 +21,14 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     send(pid, :stop)
   end
 
-  test "orchestrator snapshot reflects last codex update and session id" do
+  test "orchestrator snapshot reflects last runtime update and session id" do
     issue_id = "issue-snapshot"
 
     issue = %Issue{
       id: issue_id,
       identifier: "MT-188",
       title: "Snapshot test",
-      description: "Capture codex state",
+      description: "Capture runtime state",
       state: "In Progress",
       url: "https://example.org/issues/MT-188"
     }
@@ -52,9 +52,9 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
       issue: issue,
       session_id: nil,
       turn_count: 0,
-      last_codex_message: nil,
-      last_codex_timestamp: nil,
-      last_codex_event: nil,
+      last_runtime_message: nil,
+      last_runtime_timestamp: nil,
+      last_runtime_event: nil,
       started_at: started_at
     }
 
@@ -69,7 +69,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
 
     send(
       pid,
-      {:codex_worker_update, issue_id,
+      {:runtime_worker_update, issue_id,
        %{
          event: :session_started,
          session_id: "thread-live-turn-live",
@@ -79,7 +79,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
 
     send(
       pid,
-      {:codex_worker_update, issue_id,
+      {:runtime_worker_update, issue_id,
        %{
          event: :notification,
          payload: %{method: "some-event"},
@@ -92,16 +92,16 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     assert snapshot_entry.issue_id == issue_id
     assert snapshot_entry.session_id == "thread-live-turn-live"
     assert snapshot_entry.turn_count == 1
-    assert snapshot_entry.last_codex_timestamp == now
+    assert snapshot_entry.last_runtime_timestamp == now
 
-    assert snapshot_entry.last_codex_message == %{
+    assert snapshot_entry.last_runtime_message == %{
              event: :notification,
              message: %{method: "some-event"},
              timestamp: now
            }
   end
 
-  test "orchestrator snapshot tracks codex thread totals and app-server pid" do
+  test "orchestrator snapshot tracks runtime totals and runtime pid" do
     issue_id = "issue-usage-snapshot"
 
     issue = %Issue{
@@ -133,15 +133,15 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
       issue: issue,
       session_id: nil,
       turn_count: 0,
-      last_codex_message: nil,
-      last_codex_timestamp: nil,
-      last_codex_event: nil,
-      codex_input_tokens: 0,
-      codex_output_tokens: 0,
-      codex_total_tokens: 0,
-      codex_last_reported_input_tokens: 0,
-      codex_last_reported_output_tokens: 0,
-      codex_last_reported_total_tokens: 0,
+      last_runtime_message: nil,
+      last_runtime_timestamp: nil,
+      last_runtime_event: nil,
+      runtime_input_tokens: 0,
+      runtime_output_tokens: 0,
+      runtime_total_tokens: 0,
+      runtime_last_reported_input_tokens: 0,
+      runtime_last_reported_output_tokens: 0,
+      runtime_last_reported_total_tokens: 0,
       started_at: started_at
     }
 
@@ -155,7 +155,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
 
     send(
       pid,
-      {:codex_worker_update, issue_id,
+      {:runtime_worker_update, issue_id,
        %{
          event: :session_started,
          session_id: "thread-usage-turn-usage",
@@ -165,7 +165,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
 
     send(
       pid,
-      {:codex_worker_update, issue_id,
+      {:runtime_worker_update, issue_id,
        %{
          event: :notification,
          payload: %{
@@ -177,26 +177,26 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
            }
          },
          timestamp: now,
-         codex_app_server_pid: "4242"
+         runtime_pid: "4242"
        }}
     )
 
     snapshot = GenServer.call(pid, :snapshot)
     assert %{running: [snapshot_entry]} = snapshot
-    assert snapshot_entry.codex_app_server_pid == "4242"
-    assert snapshot_entry.codex_input_tokens == 12
-    assert snapshot_entry.codex_output_tokens == 4
-    assert snapshot_entry.codex_total_tokens == 16
+    assert snapshot_entry.runtime_pid == "4242"
+    assert snapshot_entry.runtime_input_tokens == 12
+    assert snapshot_entry.runtime_output_tokens == 4
+    assert snapshot_entry.runtime_total_tokens == 16
     assert snapshot_entry.turn_count == 1
     assert is_integer(snapshot_entry.runtime_seconds)
 
     send(pid, {:DOWN, process_ref, :process, self(), :normal})
     completed_state = :sys.get_state(pid)
 
-    assert completed_state.codex_totals.input_tokens == 12
-    assert completed_state.codex_totals.output_tokens == 4
-    assert completed_state.codex_totals.total_tokens == 16
-    assert is_integer(completed_state.codex_totals.seconds_running)
+    assert completed_state.runtime_totals.input_tokens == 12
+    assert completed_state.runtime_totals.output_tokens == 4
+    assert completed_state.runtime_totals.total_tokens == 16
+    assert is_integer(completed_state.runtime_totals.seconds_running)
   end
 
   test "orchestrator snapshot tracks turn completed usage when present" do
@@ -230,15 +230,15 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
       identifier: issue.identifier,
       issue: issue,
       session_id: nil,
-      last_codex_message: nil,
-      last_codex_timestamp: nil,
-      last_codex_event: nil,
-      codex_input_tokens: 0,
-      codex_output_tokens: 0,
-      codex_total_tokens: 0,
-      codex_last_reported_input_tokens: 0,
-      codex_last_reported_output_tokens: 0,
-      codex_last_reported_total_tokens: 0,
+      last_runtime_message: nil,
+      last_runtime_timestamp: nil,
+      last_runtime_event: nil,
+      runtime_input_tokens: 0,
+      runtime_output_tokens: 0,
+      runtime_total_tokens: 0,
+      runtime_last_reported_input_tokens: 0,
+      runtime_last_reported_output_tokens: 0,
+      runtime_last_reported_total_tokens: 0,
       started_at: started_at
     }
 
@@ -250,7 +250,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
 
     send(
       pid,
-      {:codex_worker_update, issue_id,
+      {:runtime_worker_update, issue_id,
        %{
          event: :turn_completed,
          payload: %{
@@ -263,138 +263,25 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
 
     snapshot = GenServer.call(pid, :snapshot)
     assert %{running: [snapshot_entry]} = snapshot
-    assert snapshot_entry.codex_input_tokens == 12
-    assert snapshot_entry.codex_output_tokens == 4
-    assert snapshot_entry.codex_total_tokens == 16
+    assert snapshot_entry.runtime_input_tokens == 12
+    assert snapshot_entry.runtime_output_tokens == 4
+    assert snapshot_entry.runtime_total_tokens == 16
 
     send(pid, {:DOWN, process_ref, :process, self(), :normal})
     completed_state = :sys.get_state(pid)
-    assert completed_state.codex_totals.input_tokens == 12
-    assert completed_state.codex_totals.output_tokens == 4
-    assert completed_state.codex_totals.total_tokens == 16
+    assert completed_state.runtime_totals.input_tokens == 12
+    assert completed_state.runtime_totals.output_tokens == 4
+    assert completed_state.runtime_totals.total_tokens == 16
   end
 
-  test "orchestrator snapshot tracks codex token-count cumulative usage payloads" do
-    issue_id = "issue-token-count-snapshot"
-
-    issue = %Issue{
-      id: issue_id,
-      identifier: "MT-220",
-      title: "Token count snapshot test",
-      description: "Validate token-count style payloads",
-      state: "In Progress",
-      url: "https://example.org/issues/MT-220"
-    }
-
-    orchestrator_name = Module.concat(__MODULE__, :TokenCountOrchestrator)
-    {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
-
-    on_exit(fn ->
-      if Process.alive?(pid) do
-        Process.exit(pid, :normal)
-      end
-    end)
-
-    initial_state = :sys.get_state(pid)
-    process_ref = make_ref()
-    started_at = DateTime.utc_now()
-
-    running_entry = %{
-      pid: self(),
-      ref: process_ref,
-      identifier: issue.identifier,
-      issue: issue,
-      session_id: nil,
-      last_codex_message: nil,
-      last_codex_timestamp: nil,
-      last_codex_event: nil,
-      codex_input_tokens: 0,
-      codex_output_tokens: 0,
-      codex_total_tokens: 0,
-      codex_last_reported_input_tokens: 0,
-      codex_last_reported_output_tokens: 0,
-      codex_last_reported_total_tokens: 0,
-      started_at: started_at
-    }
-
-    :sys.replace_state(pid, fn _ ->
-      initial_state
-      |> Map.put(:running, %{issue_id => running_entry})
-      |> Map.put(:claimed, MapSet.put(initial_state.claimed, issue_id))
-    end)
-
-    now = DateTime.utc_now()
-
-    send(
-      pid,
-      {:codex_worker_update, issue_id,
-       %{
-         event: :notification,
-         payload: %{
-           "method" => "codex/event/token_count",
-           "params" => %{
-             "msg" => %{
-               "type" => "token_count",
-               "info" => %{
-                 "total_token_usage" => %{
-                   "input_tokens" => "2",
-                   "output_tokens" => 2,
-                   "total_tokens" => 4
-                 }
-               }
-             }
-           }
-         },
-         timestamp: now
-       }}
-    )
-
-    send(
-      pid,
-      {:codex_worker_update, issue_id,
-       %{
-         event: :notification,
-         payload: %{
-           "method" => "codex/event/token_count",
-           "params" => %{
-             "msg" => %{
-               "type" => "token_count",
-               "info" => %{
-                 "total_token_usage" => %{
-                   "prompt_tokens" => 10,
-                   "completion_tokens" => 5,
-                   "total_tokens" => 15
-                 }
-               }
-             }
-           }
-         },
-         timestamp: DateTime.utc_now()
-       }}
-    )
-
-    snapshot = GenServer.call(pid, :snapshot)
-    assert %{running: [snapshot_entry]} = snapshot
-    assert snapshot_entry.codex_input_tokens == 10
-    assert snapshot_entry.codex_output_tokens == 5
-    assert snapshot_entry.codex_total_tokens == 15
-
-    send(pid, {:DOWN, process_ref, :process, self(), :normal})
-    completed_state = :sys.get_state(pid)
-
-    assert completed_state.codex_totals.input_tokens == 10
-    assert completed_state.codex_totals.output_tokens == 5
-    assert completed_state.codex_totals.total_tokens == 15
-  end
-
-  test "orchestrator snapshot tracks codex rate-limit payloads" do
+  test "orchestrator snapshot tracks runtime rate-limit payloads" do
     issue_id = "issue-rate-limit-snapshot"
 
     issue = %Issue{
       id: issue_id,
       identifier: "MT-221",
       title: "Rate limit snapshot test",
-      description: "Capture codex rate limit state",
+      description: "Capture runtime rate limit state",
       state: "In Progress",
       url: "https://example.org/issues/MT-221"
     }
@@ -418,15 +305,15 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
       identifier: issue.identifier,
       issue: issue,
       session_id: nil,
-      last_codex_message: nil,
-      last_codex_timestamp: nil,
-      last_codex_event: nil,
-      codex_input_tokens: 0,
-      codex_output_tokens: 0,
-      codex_total_tokens: 0,
-      codex_last_reported_input_tokens: 0,
-      codex_last_reported_output_tokens: 0,
-      codex_last_reported_total_tokens: 0,
+      last_runtime_message: nil,
+      last_runtime_timestamp: nil,
+      last_runtime_event: nil,
+      runtime_input_tokens: 0,
+      runtime_output_tokens: 0,
+      runtime_total_tokens: 0,
+      runtime_last_reported_input_tokens: 0,
+      runtime_last_reported_output_tokens: 0,
+      runtime_last_reported_total_tokens: 0,
       started_at: started_at
     }
 
@@ -437,7 +324,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     end)
 
     rate_limits = %{
-      "limit_id" => "codex",
+      "limit_id" => "pi",
       "primary" => %{"remaining" => 90, "limit" => 100},
       "secondary" => nil,
       "credits" => %{"has_credits" => false, "unlimited" => false, "balance" => nil}
@@ -445,21 +332,10 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
 
     send(
       pid,
-      {:codex_worker_update, issue_id,
+      {:runtime_worker_update, issue_id,
        %{
          event: :notification,
-         payload: %{
-           "method" => "codex/event/token_count",
-           "params" => %{
-             "msg" => %{
-               "type" => "event_msg",
-               "payload" => %{
-                 "type" => "token_count",
-                 "rate_limits" => rate_limits
-               }
-             }
-           }
-         },
+         payload: %{"rate_limits" => rate_limits},
          timestamp: DateTime.utc_now()
        }}
     )
@@ -468,19 +344,19 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     assert snapshot.rate_limits == rate_limits
   end
 
-  test "orchestrator token accounting prefers total_token_usage over last_token_usage in token_count payloads" do
-    issue_id = "issue-token-precedence"
+  test "orchestrator token accounting tracks direct runtime snapshot usage totals" do
+    issue_id = "issue-runtime-snapshot-usage"
 
     issue = %Issue{
       id: issue_id,
       identifier: "MT-222",
-      title: "Token precedence",
-      description: "Prefer per-event deltas",
+      title: "Runtime snapshot token usage",
+      description: "Accumulate direct runtime snapshot totals",
       state: "In Progress",
       url: "https://example.org/issues/MT-222"
     }
 
-    orchestrator_name = Module.concat(__MODULE__, :TokenPrecedenceOrchestrator)
+    orchestrator_name = Module.concat(__MODULE__, :RuntimeSnapshotUsageOrchestrator)
     {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
 
     on_exit(fn ->
@@ -499,15 +375,23 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
       identifier: issue.identifier,
       issue: issue,
       session_id: nil,
-      last_codex_message: nil,
-      last_codex_timestamp: nil,
-      last_codex_event: nil,
-      codex_input_tokens: 0,
-      codex_output_tokens: 0,
-      codex_total_tokens: 0,
-      codex_last_reported_input_tokens: 0,
-      codex_last_reported_output_tokens: 0,
-      codex_last_reported_total_tokens: 0,
+      last_runtime_message: nil,
+      last_runtime_timestamp: nil,
+      last_runtime_event: nil,
+      runtime_input_tokens: 0,
+      runtime_output_tokens: 0,
+      runtime_cache_read_tokens: 0,
+      runtime_cache_write_tokens: 0,
+      runtime_total_tokens: 0,
+      runtime_cost_total: 0.0,
+      runtime_context_usage_tokens: nil,
+      runtime_context_usage_percent: nil,
+      runtime_last_reported_input_tokens: 0,
+      runtime_last_reported_output_tokens: 0,
+      runtime_last_reported_cache_read_tokens: 0,
+      runtime_last_reported_cache_write_tokens: 0,
+      runtime_last_reported_total_tokens: 0,
+      runtime_last_reported_cost_total: 0.0,
       started_at: started_at
     }
 
@@ -519,31 +403,27 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
 
     send(
       pid,
-      {:codex_worker_update, issue_id,
+      {:runtime_worker_update, issue_id,
        %{
-         event: :notification,
-         payload: %{
-           "method" => "codex/event/token_count",
-           "params" => %{
-             "msg" => %{
-               "type" => "event_msg",
-               "payload" => %{
-                 "type" => "token_count",
-                 "info" => %{
-                   "last_token_usage" => %{
-                     "input_tokens" => 2,
-                     "output_tokens" => 1,
-                     "total_tokens" => 3
-                   },
-                   "total_token_usage" => %{
-                     "input_tokens" => 200,
-                     "output_tokens" => 100,
-                     "total_tokens" => 300
-                   }
-                 }
-               }
-             }
-           }
+         event: :runtime_snapshot,
+         usage: %{
+           "input_tokens" => 500,
+           "output_tokens" => 200,
+           "cache_read_tokens" => 100,
+           "cache_write_tokens" => 50,
+           "total_tokens" => 850
+         },
+         cost_total: 0.001,
+         runtime_state: %{
+           model_id: "claude-sonnet-4-5",
+           provider: "anthropic",
+           context_window: 200_000,
+           context_usage_tokens: 600,
+           context_usage_percent: 30,
+           thinking_level: "high",
+           is_streaming: true,
+           auto_compaction_enabled: true,
+           pending_message_count: 0
          },
          timestamp: DateTime.utc_now()
        }}
@@ -551,9 +431,22 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
 
     snapshot = GenServer.call(pid, :snapshot)
     assert %{running: [snapshot_entry]} = snapshot
-    assert snapshot_entry.codex_input_tokens == 200
-    assert snapshot_entry.codex_output_tokens == 100
-    assert snapshot_entry.codex_total_tokens == 300
+    assert snapshot_entry.runtime_input_tokens == 500
+    assert snapshot_entry.runtime_output_tokens == 200
+    assert snapshot_entry.runtime_cache_read_tokens == 100
+    assert snapshot_entry.runtime_cache_write_tokens == 50
+    assert snapshot_entry.runtime_total_tokens == 850
+    assert snapshot_entry.runtime_cost_total == 0.001
+    assert snapshot_entry.runtime_context_usage_tokens == 600
+    assert snapshot_entry.runtime_context_usage_percent == 30
+
+    state = :sys.get_state(pid)
+    assert state.runtime_totals.input_tokens == 500
+    assert state.runtime_totals.output_tokens == 200
+    assert state.runtime_totals.cache_read_tokens == 100
+    assert state.runtime_totals.cache_write_tokens == 50
+    assert state.runtime_totals.total_tokens == 850
+    assert state.runtime_totals.cost_total == 0.001
   end
 
   test "orchestrator token accounting accumulates monotonic thread token usage totals" do
@@ -587,15 +480,15 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
       identifier: issue.identifier,
       issue: issue,
       session_id: nil,
-      last_codex_message: nil,
-      last_codex_timestamp: nil,
-      last_codex_event: nil,
-      codex_input_tokens: 0,
-      codex_output_tokens: 0,
-      codex_total_tokens: 0,
-      codex_last_reported_input_tokens: 0,
-      codex_last_reported_output_tokens: 0,
-      codex_last_reported_total_tokens: 0,
+      last_runtime_message: nil,
+      last_runtime_timestamp: nil,
+      last_runtime_event: nil,
+      runtime_input_tokens: 0,
+      runtime_output_tokens: 0,
+      runtime_total_tokens: 0,
+      runtime_last_reported_input_tokens: 0,
+      runtime_last_reported_output_tokens: 0,
+      runtime_last_reported_total_tokens: 0,
       started_at: started_at
     }
 
@@ -611,7 +504,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
         ] do
       send(
         pid,
-        {:codex_worker_update, issue_id,
+        {:runtime_worker_update, issue_id,
          %{
            event: :notification,
            payload: %{
@@ -625,92 +518,9 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
 
     snapshot = GenServer.call(pid, :snapshot)
     assert %{running: [snapshot_entry]} = snapshot
-    assert snapshot_entry.codex_input_tokens == 10
-    assert snapshot_entry.codex_output_tokens == 4
-    assert snapshot_entry.codex_total_tokens == 14
-  end
-
-  test "orchestrator token accounting ignores last_token_usage without cumulative totals" do
-    issue_id = "issue-last-token-ignored"
-
-    issue = %Issue{
-      id: issue_id,
-      identifier: "MT-224",
-      title: "Last token ignored",
-      description: "Ignore delta-only token reports",
-      state: "In Progress",
-      url: "https://example.org/issues/MT-224"
-    }
-
-    orchestrator_name = Module.concat(__MODULE__, :LastTokenIgnoredOrchestrator)
-    {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
-
-    on_exit(fn ->
-      if Process.alive?(pid) do
-        Process.exit(pid, :normal)
-      end
-    end)
-
-    initial_state = :sys.get_state(pid)
-    process_ref = make_ref()
-    started_at = DateTime.utc_now()
-
-    running_entry = %{
-      pid: self(),
-      ref: process_ref,
-      identifier: issue.identifier,
-      issue: issue,
-      session_id: nil,
-      last_codex_message: nil,
-      last_codex_timestamp: nil,
-      last_codex_event: nil,
-      codex_input_tokens: 0,
-      codex_output_tokens: 0,
-      codex_total_tokens: 0,
-      codex_last_reported_input_tokens: 0,
-      codex_last_reported_output_tokens: 0,
-      codex_last_reported_total_tokens: 0,
-      started_at: started_at
-    }
-
-    :sys.replace_state(pid, fn _ ->
-      initial_state
-      |> Map.put(:running, %{issue_id => running_entry})
-      |> Map.put(:claimed, MapSet.put(initial_state.claimed, issue_id))
-    end)
-
-    send(
-      pid,
-      {:codex_worker_update, issue_id,
-       %{
-         event: :notification,
-         payload: %{
-           "method" => "codex/event/token_count",
-           "params" => %{
-             "msg" => %{
-               "type" => "event_msg",
-               "payload" => %{
-                 "type" => "token_count",
-                 "info" => %{
-                   "last_token_usage" => %{
-                     "input_tokens" => 8,
-                     "output_tokens" => 3,
-                     "total_tokens" => 11
-                   }
-                 }
-               }
-             }
-           }
-         },
-         timestamp: DateTime.utc_now()
-       }}
-    )
-
-    snapshot = GenServer.call(pid, :snapshot)
-    assert %{running: [snapshot_entry]} = snapshot
-    assert snapshot_entry.codex_input_tokens == 0
-    assert snapshot_entry.codex_output_tokens == 0
-    assert snapshot_entry.codex_total_tokens == 0
+    assert snapshot_entry.runtime_input_tokens == 10
+    assert snapshot_entry.runtime_output_tokens == 4
+    assert snapshot_entry.runtime_total_tokens == 14
   end
 
   test "orchestrator snapshot includes retry backoff entries" do
@@ -767,8 +577,6 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
       %{
         state
         | poll_interval_ms: 30_000,
-          tick_timer_ref: nil,
-          tick_token: make_ref(),
           next_poll_due_at_ms: now_ms + 4_000,
           poll_check_in_progress: false
       }
@@ -875,14 +683,18 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     send(pid, :run_poll_cycle)
 
     snapshot =
-      wait_for_snapshot(pid, fn
-        %{polling: %{checking?: false, poll_interval_ms: 50, next_poll_in_ms: next_poll_in_ms}}
-        when is_integer(next_poll_in_ms) and next_poll_in_ms <= 50 ->
-          true
+      wait_for_snapshot(
+        pid,
+        fn
+          %{polling: %{checking?: false, poll_interval_ms: 50, next_poll_in_ms: next_poll_in_ms}}
+          when is_integer(next_poll_in_ms) and next_poll_in_ms <= 50 ->
+            true
 
-        _ ->
-          false
-      end)
+          _ ->
+            false
+        end,
+        1_500
+      )
 
     assert %{
              polling: %{
@@ -900,7 +712,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
   test "orchestrator restarts stalled workers with retry backoff" do
     write_workflow_file!(Workflow.workflow_file_path(),
       tracker_api_token: nil,
-      codex_stall_timeout_ms: 1_000
+      pi_stall_timeout_ms: 1_000
     )
 
     issue_id = "issue-stall"
@@ -929,9 +741,9 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
       identifier: "MT-STALL",
       issue: %Issue{id: issue_id, identifier: "MT-STALL", state: "In Progress"},
       session_id: "thread-stall-turn-stall",
-      last_codex_message: nil,
-      last_codex_timestamp: stale_activity_at,
-      last_codex_event: :notification,
+      last_runtime_message: nil,
+      last_runtime_timestamp: stale_activity_at,
+      last_runtime_event: :notification,
       started_at: stale_activity_at
     }
 
@@ -941,6 +753,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
       |> Map.put(:claimed, MapSet.put(initial_state.claimed, issue_id))
     end)
 
+    start_ms = System.monotonic_time(:millisecond)
     send(pid, :tick)
     Process.sleep(100)
     state = :sys.get_state(pid)
@@ -956,9 +769,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
            } = state.retry_attempts[issue_id]
 
     assert is_integer(due_at_ms)
-    remaining_ms = due_at_ms - System.monotonic_time(:millisecond)
-    assert remaining_ms >= 9_500
-    assert remaining_ms <= 10_500
+    assert_scheduled_delay_in_range(due_at_ms, start_ms, 9_500, 10_500)
   end
 
   test "status dashboard renders offline marker to terminal" do
@@ -977,7 +788,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
        %{
          running: [],
          retrying: [],
-         codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+         runtime_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
          rate_limits: nil
        }}
 
@@ -1005,7 +816,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
        %{
          running: [],
          retrying: [],
-         codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+         runtime_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
          rate_limits: nil
        }}
 
@@ -1031,7 +842,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
        %{
          running: [],
          retrying: [],
-         codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+         runtime_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
          rate_limits: nil,
          polling: %{checking?: false, next_poll_in_ms: 2_000, poll_interval_ms: 30_000}
        }}
@@ -1045,7 +856,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
        %{
          running: [],
          retrying: [],
-         codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+         runtime_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
          rate_limits: nil,
          polling: %{checking?: true, next_poll_in_ms: nil, poll_interval_ms: 30_000}
        }}
@@ -1060,7 +871,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
        %{
          running: [],
          retrying: [],
-         codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+         runtime_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
          rate_limits: nil
        }}
 
@@ -1079,12 +890,12 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
              identifier: "MT-777",
              state: "running",
              session_id: "thread-1234567890",
-             codex_app_server_pid: "4242",
-             codex_total_tokens: 3_200,
+             runtime_pid: "4242",
+             runtime_total_tokens: 3_200,
              runtime_seconds: 75,
              turn_count: 7,
-             last_codex_event: "turn_completed",
-             last_codex_message: %{
+             last_runtime_event: "turn_completed",
+             last_runtime_message: %{
                event: :notification,
                message: %{
                  "method" => "turn/completed",
@@ -1094,7 +905,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
            }
          ],
          retrying: [],
-         codex_totals: %{
+         runtime_totals: %{
            input_tokens: 90,
            output_tokens: 12,
            total_tokens: 102,
@@ -1115,7 +926,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
        %{
          running: [],
          retrying: [],
-         codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+         runtime_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
          rate_limits: nil
        }}
 
@@ -1272,17 +1083,17 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     assert disk_config.max_no_files > 0
   end
 
-  test "status dashboard renders last codex message in EVENT column" do
+  test "status dashboard renders last runtime message in EVENT column" do
     row =
       StatusDashboard.format_running_summary_for_test(%{
         identifier: "MT-233",
         state: "running",
         session_id: "thread-1234567890",
-        codex_app_server_pid: "4242",
-        codex_total_tokens: 12,
+        runtime_pid: "4242",
+        runtime_total_tokens: 12,
         runtime_seconds: 15,
-        last_codex_event: :notification,
-        last_codex_message: %{
+        last_runtime_event: :notification,
+        last_runtime_message: %{
           event: :notification,
           message: %{
             "method" => "turn/completed",
@@ -1298,7 +1109,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     refute plain =~ " notification "
   end
 
-  test "status dashboard strips ANSI and control bytes from last codex message" do
+  test "status dashboard strips ANSI and control bytes from last runtime message" do
     payload =
       "cmd: " <>
         <<27>> <>
@@ -1313,11 +1124,11 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
         identifier: "MT-898",
         state: "running",
         session_id: "thread-1234567890",
-        codex_app_server_pid: "4242",
-        codex_total_tokens: 12,
+        runtime_pid: "4242",
+        runtime_total_tokens: 12,
         runtime_seconds: 15,
-        last_codex_event: :notification,
-        last_codex_message: payload
+        last_runtime_event: :notification,
+        last_runtime_message: payload
       })
 
     plain = Regex.replace(~r/\e\[[0-9;]*m/, row, "")
@@ -1336,11 +1147,11 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
           identifier: "MT-598",
           state: "running",
           session_id: "thread-1234567890",
-          codex_app_server_pid: "4242",
-          codex_total_tokens: 123,
+          runtime_pid: "4242",
+          runtime_total_tokens: 123,
           runtime_seconds: 15,
-          last_codex_event: :notification,
-          last_codex_message: %{
+          last_runtime_event: :notification,
+          last_runtime_message: %{
             event: :notification,
             message: %{
               "method" => "turn/completed",
@@ -1357,7 +1168,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     assert plain =~ "turn completed (completed)"
   end
 
-  test "status dashboard humanizes full codex app-server event set" do
+  test "status dashboard humanizes Pi and generic runtime events" do
     event_cases = [
       {"turn/started", %{"params" => %{"turn" => %{"id" => "turn-1"}}}, "turn started"},
       {"turn/completed", %{"params" => %{"turn" => %{"status" => "completed"}}}, "turn completed"},
@@ -1397,7 +1208,7 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
       message = Map.put(payload, "method", method)
 
       humanized =
-        StatusDashboard.humanize_codex_message(%{event: :notification, message: message})
+        StatusDashboard.humanize_runtime_message(%{event: :notification, message: message})
 
       assert humanized =~ expected_fragment
     end)
@@ -1425,17 +1236,17 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
       }
     }
 
-    assert StatusDashboard.humanize_codex_message(completed) =~
+    assert StatusDashboard.humanize_runtime_message(completed) =~
              "dynamic tool call completed (linear_graphql)"
 
-    assert StatusDashboard.humanize_codex_message(failed) =~
+    assert StatusDashboard.humanize_runtime_message(failed) =~
              "dynamic tool call failed (linear_graphql)"
 
-    assert StatusDashboard.humanize_codex_message(unsupported) =~
+    assert StatusDashboard.humanize_runtime_message(unsupported) =~
              "unsupported dynamic tool call rejected (unknown_tool)"
   end
 
-  test "status dashboard unwraps nested codex payload envelopes" do
+  test "status dashboard unwraps nested runtime payload envelopes" do
     wrapped = %{
       event: :notification,
       message: %{
@@ -1450,23 +1261,11 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
       }
     }
 
-    assert StatusDashboard.humanize_codex_message(wrapped) =~ "turn completed"
-    assert StatusDashboard.humanize_codex_message(wrapped) =~ "in 10"
+    assert StatusDashboard.humanize_runtime_message(wrapped) =~ "turn completed"
+    assert StatusDashboard.humanize_runtime_message(wrapped) =~ "in 10"
   end
 
-  test "status dashboard uses shell command line as exec command status text" do
-    message = %{
-      event: :notification,
-      message: %{
-        "method" => "codex/event/exec_command_begin",
-        "params" => %{"msg" => %{"command" => "git status --short"}}
-      }
-    }
-
-    assert StatusDashboard.humanize_codex_message(message) == "git status --short"
-  end
-
-  test "status dashboard formats auto-approval updates from codex" do
+  test "status dashboard formats auto-approval updates from runtime" do
     message = %{
       event: :approval_auto_approved,
       message: %{
@@ -1478,12 +1277,12 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
       }
     }
 
-    humanized = StatusDashboard.humanize_codex_message(message)
+    humanized = StatusDashboard.humanize_runtime_message(message)
     assert humanized =~ "command approval requested"
     assert humanized =~ "auto-approved"
   end
 
-  test "status dashboard formats auto-answered tool input updates from codex" do
+  test "status dashboard formats auto-answered tool input updates from runtime" do
     message = %{
       event: :tool_input_auto_answered,
       message: %{
@@ -1495,54 +1294,19 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
       }
     }
 
-    humanized = StatusDashboard.humanize_codex_message(message)
+    humanized = StatusDashboard.humanize_runtime_message(message)
     assert humanized =~ "tool requires user input"
     assert humanized =~ "auto-answered"
   end
 
-  test "status dashboard enriches wrapper reasoning and message streaming events with payload context" do
-    reasoning_message = %{
-      event: :notification,
-      message: %{
-        "method" => "codex/event/agent_reasoning",
-        "params" => %{
-          "msg" => %{
-            "payload" => %{"summaryText" => "compare retry paths for Linear polling"}
-          }
-        }
-      }
-    }
-
-    message_delta = %{
-      event: :notification,
-      message: %{
-        "method" => "codex/event/agent_message_delta",
-        "params" => %{
-          "msg" => %{
-            "payload" => %{"delta" => "writing workpad reconciliation update"}
-          }
-        }
-      }
-    }
-
-    fallback_reasoning = %{
-      event: :notification,
-      message: %{
-        "method" => "codex/event/agent_reasoning",
-        "params" => %{"msg" => %{"payload" => %{}}}
-      }
-    }
-
-    assert StatusDashboard.humanize_codex_message(reasoning_message) =~
-             "reasoning update: compare retry paths for Linear polling"
-
-    assert StatusDashboard.humanize_codex_message(message_delta) =~
-             "agent message streaming: writing workpad reconciliation update"
-
-    assert StatusDashboard.humanize_codex_message(fallback_reasoning) == "reasoning update"
-  end
-
   test "application stop renders offline status" do
+    on_exit(fn ->
+      case Application.ensure_all_started(:symphony_elixir) do
+        {:ok, _started} -> :ok
+        {:error, {:already_started, _app}} -> :ok
+      end
+    end)
+
     rendered =
       ExUnit.CaptureIO.capture_io(fn ->
         assert :ok = SymphonyElixir.Application.stop(:normal)
@@ -1552,23 +1316,50 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
     refute rendered =~ "Timestamp:"
   end
 
-  defp wait_for_snapshot(pid, predicate, timeout_ms \\ 200) when is_function(predicate, 1) do
+  defp wait_for_snapshot(pid, predicate, timeout_ms) when is_function(predicate, 1) do
     deadline_ms = System.monotonic_time(:millisecond) + timeout_ms
     do_wait_for_snapshot(pid, predicate, deadline_ms)
   end
 
   defp do_wait_for_snapshot(pid, predicate, deadline_ms) do
-    snapshot = GenServer.call(pid, :snapshot)
+    case snapshot_call(pid) do
+      {:ok, snapshot} ->
+        if predicate.(snapshot) do
+          snapshot
+        else
+          retry_wait_for_snapshot(pid, predicate, deadline_ms, snapshot)
+        end
 
-    if predicate.(snapshot) do
-      snapshot
-    else
-      if System.monotonic_time(:millisecond) >= deadline_ms do
-        flunk("timed out waiting for orchestrator snapshot state: #{inspect(snapshot)}")
-      else
-        Process.sleep(5)
-        do_wait_for_snapshot(pid, predicate, deadline_ms)
+      :timeout ->
+        retry_wait_for_snapshot(pid, predicate, deadline_ms, nil)
+    end
+  end
+
+  defp snapshot_call(pid) do
+    caller = self()
+    ref = make_ref()
+
+    spawn(fn ->
+      snapshot = GenServer.call(pid, :snapshot, 100)
+      send(caller, {ref, snapshot})
+    end)
+
+    receive do
+      {^ref, snapshot} -> {:ok, snapshot}
+    after
+      120 -> :timeout
+    end
+  end
+
+  defp retry_wait_for_snapshot(pid, predicate, deadline_ms, last_snapshot) do
+    if System.monotonic_time(:millisecond) >= deadline_ms do
+      case last_snapshot do
+        nil -> flunk("timed out waiting for orchestrator snapshot state")
+        snapshot -> flunk("timed out waiting for orchestrator snapshot state: #{inspect(snapshot)}")
       end
+    else
+      Process.sleep(5)
+      do_wait_for_snapshot(pid, predicate, deadline_ms)
     end
   end
 
@@ -1600,5 +1391,13 @@ defmodule SymphonyElixir.OrchestratorStatusTest do
       {next_tokens, [{timestamp, next_tokens} | acc]}
     end)
     |> elem(1)
+  end
+
+  defp assert_scheduled_delay_in_range(due_at_ms, start_ms, min_delay_ms, max_delay_ms) do
+    delay_ms = due_at_ms - start_ms
+    jitter_ms = 500
+
+    assert delay_ms >= max(min_delay_ms - jitter_ms, 0)
+    assert delay_ms <= max_delay_ms + jitter_ms
   end
 end

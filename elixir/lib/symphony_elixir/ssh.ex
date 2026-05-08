@@ -1,5 +1,10 @@
 defmodule SymphonyElixir.SSH do
-  @moduledoc false
+  @moduledoc """
+  SSH utilities for remote worker execution.
+
+  Provides command execution and port-based stdio transport over SSH,
+  supporting the worker architecture where Pi runs on remote hosts.
+  """
 
   @spec run(String.t(), String.t(), keyword()) :: {:ok, {String.t(), non_neg_integer()}} | {:error, term()}
   def run(host, command, opts \\ []) when is_binary(host) and is_binary(command) do
@@ -12,13 +17,14 @@ defmodule SymphonyElixir.SSH do
   def start_port(host, command, opts \\ []) when is_binary(host) and is_binary(command) do
     with {:ok, executable} <- ssh_executable() do
       line_bytes = Keyword.get(opts, :line)
+      reverse_forward = Keyword.get(opts, :reverse_forward)
 
       port_opts =
         [
           :binary,
           :exit_status,
           :stderr_to_stdout,
-          args: Enum.map(ssh_args(host, command), &String.to_charlist/1)
+          args: Enum.map(ssh_args(host, command, reverse_forward: reverse_forward), &String.to_charlist/1)
         ]
         |> maybe_put_line_option(line_bytes)
 
@@ -38,13 +44,15 @@ defmodule SymphonyElixir.SSH do
     end
   end
 
-  defp ssh_args(host, command) do
+  defp ssh_args(host, command, opts \\ []) do
     %{destination: destination, port: port} = parse_target(host)
+    reverse_forward = Keyword.get(opts, :reverse_forward)
 
     []
     |> maybe_put_config()
     |> Kernel.++(["-T"])
     |> maybe_put_port(port)
+    |> maybe_put_reverse_forward(reverse_forward)
     |> Kernel.++([destination, remote_shell_command(command)])
   end
 
@@ -64,12 +72,15 @@ defmodule SymphonyElixir.SSH do
   defp maybe_put_port(args, nil), do: args
   defp maybe_put_port(args, port), do: args ++ ["-p", port]
 
+  defp maybe_put_reverse_forward(args, nil), do: args
+
+  defp maybe_put_reverse_forward(args, {remote_port, local_port}) do
+    args ++ ["-R", "#{remote_port}:127.0.0.1:#{local_port}"]
+  end
+
   defp parse_target(target) when is_binary(target) do
     trimmed_target = String.trim(target)
 
-    # OpenSSH does not interpret bare "host:port" as "host + port"; it treats the
-    # whole value as a hostname and leaves the port at 22. We split that shorthand
-    # here so worker config can use "localhost:2222" without requiring ssh:// URIs.
     case Regex.run(~r/^(.*):(\d+)$/, trimmed_target, capture: :all_but_first) do
       [destination, port] ->
         if valid_port_destination?(destination) do
@@ -89,8 +100,6 @@ defmodule SymphonyElixir.SSH do
   end
 
   defp bracketed_host?(destination) when is_binary(destination) do
-    # IPv6 literals contain ":" already, so we only accept additional ":port"
-    # parsing when the host is explicitly bracketed, e.g. "[::1]:2222".
     String.contains?(destination, "[") and String.contains?(destination, "]")
   end
 

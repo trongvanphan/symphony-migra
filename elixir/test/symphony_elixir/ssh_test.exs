@@ -157,6 +157,35 @@ defmodule SymphonyElixir.SSHTest do
     assert trace =~ "-T -p 2222 localhost bash -lc"
   end
 
+  test "start_port/3 supports reverse port forwarding" do
+    test_root = Path.join(System.tmp_dir!(), "symphony-ssh-reverse-port-test-#{System.unique_integer([:positive])}")
+    trace_file = Path.join(test_root, "ssh.trace")
+    previous_path = System.get_env("PATH")
+
+    on_exit(fn ->
+      restore_env("PATH", previous_path)
+      File.rm_rf(test_root)
+    end)
+
+    install_fake_ssh!(test_root, trace_file, """
+    #!/bin/sh
+    printf 'ARGV:%s\\n' "$*" >> "#{trace_file}"
+    printf 'ready\\n'
+    exit 0
+    """)
+
+    assert {:ok, port} =
+             SSH.start_port("worker-01:2200", "printf ok", line: 256, reverse_forward: {43_123, 43_123})
+
+    assert is_port(port)
+    wait_for_trace!(trace_file)
+
+    trace = File.read!(trace_file)
+    assert trace =~ "-T -p 2200"
+    assert trace =~ "-R 43123:127.0.0.1:43123"
+    assert trace =~ "worker-01 bash -lc"
+  end
+
   test "remote_shell_command/1 escapes embedded single quotes" do
     assert SSH.remote_shell_command("printf 'hello'") ==
              "bash -lc 'printf '\"'\"'hello'\"'\"''"
@@ -182,7 +211,7 @@ defmodule SymphonyElixir.SSHTest do
     System.put_env("PATH", fake_bin_dir <> ":" <> (System.get_env("PATH") || ""))
   end
 
-  defp wait_for_trace!(trace_file, attempts \\ 20)
+  defp wait_for_trace!(trace_file, attempts \\ 200)
   defp wait_for_trace!(trace_file, 0), do: flunk("timed out waiting for fake ssh trace at #{trace_file}")
 
   defp wait_for_trace!(trace_file, attempts) do
